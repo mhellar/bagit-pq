@@ -379,7 +379,9 @@ fn cmd_verify(dir: &Path, pubkey_override: Option<&Path>) -> Result<()> {
 
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. Check Payload-Oxum if present
+    // 1. Check Payload-Oxum & declared PQC/Merkle metadata in bag-info.txt
+    let mut info_merkle_root: Option<String> = None;
+    let mut info_pqc_pubkey_sha512: Option<String> = None;
     if let Ok(info) = fs::read_to_string(dir.join("bag-info.txt")) {
         for line in info.lines() {
             if let Some(oxum) = line.strip_prefix("Payload-Oxum:") {
@@ -395,6 +397,10 @@ fn cmd_verify(dir: &Path, pubkey_override: Option<&Path>) -> Result<()> {
                         actual
                     ));
                 }
+            } else if let Some(mr) = line.strip_prefix("Merkle-Root-SHA3-512:") {
+                info_merkle_root = Some(mr.trim().to_ascii_lowercase());
+            } else if let Some(pk) = line.strip_prefix("Post-Quantum-PubKey-SHA512:") {
+                info_pqc_pubkey_sha512 = Some(pk.trim().to_ascii_lowercase());
             }
         }
     }
@@ -442,13 +448,31 @@ fn cmd_verify(dir: &Path, pubkey_override: Option<&Path>) -> Result<()> {
         }
     }
 
-    // 4. Verify SHA3-512 Merkle root if pqc-merkle.json exists
+    // 4. Verify SHA3-512 Merkle root & NIST PQC signature (fail-closed against stripping)
+    let recomputed = build_merkle_manifest(hashed.clone())?;
     let merkle_path = dir.join("pqc-merkle.json");
+    let sig_path = dir.join("pqc-signature.json");
     let mut merkle_verified = false;
-    if merkle_path.is_file() {
+    let require_sig = pubkey_override.is_some() || info_pqc_pubkey_sha512.is_some();
+
+    if let Some(ref declared_root) = info_merkle_root {
+        if declared_root != &recomputed.merkle_root_sha3_512 {
+            errors.push(format!(
+                "BAG-INFO MERKLE ROOT MISMATCH: declared {}, recomputed {}",
+                declared_root, recomputed.merkle_root_sha3_512
+            ));
+        }
+    }
+
+    if !merkle_path.is_file() {
+        if require_sig || sig_path.is_file() {
+            errors.push(
+                "MISSING pqc-merkle.json (required for signature verification)".to_string(),
+            );
+        }
+    } else {
         let raw = fs::read(&merkle_path)?;
         let recorded: MerkleManifest = serde_json::from_slice(&raw)?;
-        let recomputed = build_merkle_manifest(hashed.clone())?;
         if recorded.merkle_root_sha3_512 != recomputed.merkle_root_sha3_512 {
             errors.push(format!(
                 "MERKLE ROOT MISMATCH: recorded {}, recomputed {}",
@@ -458,25 +482,58 @@ fn cmd_verify(dir: &Path, pubkey_override: Option<&Path>) -> Result<()> {
             merkle_verified = true;
         }
 
-        // 5. Verify NIST PQC signature if pqc-signature.json exists
-        let sig_path = dir.join("pqc-signature.json");
-        if sig_path.is_file() {
+        // 5. Verify NIST PQC signature (mandatory whenever --pubkey is pinned or bag-info declares a PQC key)
+        if !sig_path.is_file() {
+            if require_sig {
+                errors.push(
+                    "MISSING pqc-signature.json (signature stripped or absent while verification required)"
+                        .to_string(),
+                );
+            }
+        } else {
             let sig: PqcSignatureFile = serde_json::from_str(&fs::read_to_string(&sig_path)?)?;
+            let mut alg_ok = true;
             let pinned_pk = if let Some(pk_path) = pubkey_override {
                 let pf: PqcPublicKeyFile = serde_json::from_str(&fs::read_to_string(pk_path)?)?;
+                if pf.algorithm != sig.algorithm {
+                    errors.push(format!(
+                        "PQC ALGORITHM MISMATCH: pinned pubkey is {:?}, signature is {:?}",
+                        pf.algorithm, sig.algorithm
+                    ));
+                    alg_ok = false;
+                }
+                if let Some(ref declared_pk) = info_pqc_pubkey_sha512 {
+                    if declared_pk != &pf.public_key_sha512 {
+                        errors.push(format!(
+                            "PQC PUBKEY MISMATCH: bag-info declares {}, pinned pubkey is {}",
+                            declared_pk, pf.public_key_sha512
+                        ));
+                    }
+                }
                 Some(pf.public_key_b64)
             } else {
+                if let Some(ref declared_pk) = info_pqc_pubkey_sha512 {
+                    if declared_pk != &sig.public_key_sha512 {
+                        errors.push(format!(
+                            "PQC PUBKEY MISMATCH: bag-info declares {}, signature uses {}",
+                            declared_pk, sig.public_key_sha512
+                        ));
+                    }
+                }
                 None
             };
-            let ok = verify_bytes(&sig, &raw, pinned_pk.as_deref())?;
-            if !ok {
-                errors.push(format!("PQC SIGNATURE INVALID ({})", sig.standard));
-            } else {
-                println!(
-                    "  ✓ PQC Signature PASS ({}, pubkey sha512: {}…)",
-                    sig.standard,
-                    &sig.public_key_sha512[..16]
-                );
+
+            if alg_ok {
+                let ok = verify_bytes(&sig, &raw, pinned_pk.as_deref())?;
+                if !ok {
+                    errors.push(format!("PQC SIGNATURE INVALID ({})", sig.standard));
+                } else {
+                    println!(
+                        "  ✓ PQC Signature PASS ({}, pubkey sha512: {}…)",
+                        sig.standard,
+                        &sig.public_key_sha512[..16]
+                    );
+                }
             }
         }
     }
