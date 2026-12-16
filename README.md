@@ -52,4 +52,4 @@ wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/releas
 ```
 
 ## License
-Dual-licensed under **MIT OR Apache-2.0**.
+Dual-licensed under **MIT OR Apache-2.0**. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
