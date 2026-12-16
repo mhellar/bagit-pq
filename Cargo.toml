@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bagit-pq-core",
+    "crates/bagit-pq-cli",
+    "crates/bagit-pq-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Mark Hellar <mark@hellarstudios.com>"]
+description = "Modern RFC 8493 BagIt rebuilt in Rust + WebAssembly with 512-bit multi-hashing, SHA3-512 Merkle roots, CIDv1, and NIST FIPS 205/204 post-quantum signatures."
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

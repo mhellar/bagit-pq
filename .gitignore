@@ -1,0 +1,4 @@
+/target
+/bin
+*.key.json
+.DS_Store
