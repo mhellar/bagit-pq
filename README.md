@@ -18,6 +18,9 @@ Built for museum time-based media conservators, digital archivists, and artists 
 - `crates/bagit-pq-wasm` — `wasm-bindgen` WebAssembly bindings (`web/pkg/`)
 - `web/index.html` — Zero-install Browser BagIt + PQC Studio
 
+## Download
+Prebuilt `bagit-pq` binaries for Linux, macOS (Intel and Apple silicon) and Windows are on the [Releases page](https://github.com/mhellar/bagit-pq/releases), along with a `SHA256SUMS` file. They are not code-signed, so macOS and Windows may warn the first time you run one.
+
 ## CLI Quickstart
 ```bash
 # 1. Generate a NIST FIPS 205 (SLH-DSA-SHAKE-256s) or FIPS 204 (ML-DSA-87) keypair
