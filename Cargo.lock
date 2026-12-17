@@ -90,7 +90,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bagit-pq-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "bagit-pq-core",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "bagit-pq-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64",
  "blake3",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "bagit-pq-wasm"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bagit-pq-core",
  "getrandom",

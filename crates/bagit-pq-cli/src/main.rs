@@ -3,7 +3,8 @@ mod gpu;
 use anyhow::{anyhow, bail, Context, Result};
 use bagit_pq_core::{
     build_merkle_manifest, format_bag_info_pairs, format_bagit_txt, format_fetch_txt,
-    format_manifest, hash_bytes_selected, hash_file_selected, keygen, parse_bag_info,
+    format_manifest, hash_bytes_selected, hash_file_selected, hash_file_with_len, keygen,
+    parse_bag_info,
     parse_bagit_txt, parse_fetch_txt, parse_manifest, sign_bytes, verify_bytes, FetchEntry,
     HashAlg, HashSelection, MerkleManifest, PayloadEntry, PqcAlg, PqcKeypairFile,
     PqcPublicKeyFile, PqcSignatureFile,
@@ -499,12 +500,12 @@ fn hash_payload_parallel(
 
     if let Some(ref mut gpu_hasher) = gpu_ctx {
         let mut small_paths: Vec<(PathBuf, u64)> = Vec::new();
-        let mut large_paths: Vec<PathBuf> = Vec::new();
+        let mut large_paths: Vec<(PathBuf, u64)> = Vec::new();
         for (p, len) in payload_files {
             if len <= gpu::MAX_GPU_FILE_BYTES {
                 small_paths.push((p, len));
             } else {
-                large_paths.push(p);
+                large_paths.push((p, len));
             }
         }
 
@@ -617,8 +618,8 @@ fn hash_payload_parallel(
         if !large_paths.is_empty() {
             let large_entries: Vec<PayloadEntry> = large_paths
                 .par_iter()
-                .map(|full| -> Result<PayloadEntry> {
-                    let md = hash_file_selected(full, sel)
+                .map(|(full, len)| -> Result<PayloadEntry> {
+                    let md = hash_file_with_len(full, *len, sel)
                         .with_context(|| format!("hashing {}", full.display()))?;
                     let rel = to_posix_rel(bag_dir, full)?;
                     Ok(PayloadEntry {
@@ -643,8 +644,8 @@ fn hash_payload_parallel(
 
     let mut entries: Vec<PayloadEntry> = payload_files
         .par_iter()
-        .map(|(full, _)| -> Result<PayloadEntry> {
-            let md = hash_file_selected(full, sel)
+        .map(|(full, len)| -> Result<PayloadEntry> {
+            let md = hash_file_with_len(full, *len, sel)
                 .with_context(|| format!("hashing {}", full.display()))?;
             let rel = to_posix_rel(bag_dir, full)?;
             Ok(PayloadEntry {
@@ -1266,15 +1267,15 @@ fn cmd_diff(dir: &Path) -> Result<()> {
     disk_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut seen = BTreeSet::new();
-    let mut to_hash: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut to_hash: Vec<(PathBuf, u64, String, String)> = Vec::new();
     let mut untracked = Vec::new();
 
-    for (full, _) in disk_files {
+    for (full, len) in disk_files {
         let rel = to_posix_rel(dir, &full)?;
         seen.insert(rel.clone());
         match expected.get(&rel) {
             None => untracked.push(rel),
-            Some(exp) => to_hash.push((full, rel, exp.clone())),
+            Some(exp) => to_hash.push((full, len, rel, exp.clone())),
         }
     }
     untracked.sort();
@@ -1282,8 +1283,8 @@ fn cmd_diff(dir: &Path) -> Result<()> {
     let diff_sel = HashSelection::from_algs(&[*alg], false);
     let mut modified: Vec<String> = to_hash
         .par_iter()
-        .map(|(full, rel, exp)| -> Result<Option<String>> {
-            let md = hash_file_selected(full, diff_sel)?;
+        .map(|(full, len, rel, exp)| -> Result<Option<String>> {
+            let md = hash_file_with_len(full, *len, diff_sel)?;
             Ok(if md.get(*alg) != exp {
                 Some(rel.clone())
             } else {

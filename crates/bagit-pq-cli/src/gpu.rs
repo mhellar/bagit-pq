@@ -8,7 +8,7 @@ const DEFAULT_MAX_BATCH_BYTES: usize = 96 * 1024 * 1024; // 96 MiB per GPU compu
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FileDesc {
-    word_offset: u32,
+    vec4_offset: u32,
     num_blocks: u32,
 }
 
@@ -29,6 +29,7 @@ pub struct GpuHasher {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     buffers: Option<GpuBuffers>,
+    words_scratch: Vec<u32>,
     pub max_batch_bytes: usize,
     pub adapter_name: String,
     pub backend_name: String,
@@ -126,6 +127,7 @@ impl GpuHasher {
             pipeline,
             bind_group_layout,
             buffers: None,
+            words_scratch: Vec::new(),
             max_batch_bytes,
             adapter_name,
             backend_name,
@@ -256,7 +258,7 @@ impl GpuHasher {
                     break;
                 }
                 descs.push(FileDesc {
-                    word_offset: total_words as u32,
+                    vec4_offset: (total_words / 4) as u32,
                     num_blocks: (padded_bytes / 64) as u32,
                 });
                 total_words += padded_bytes / 4;
@@ -264,13 +266,16 @@ impl GpuHasher {
                 idx += 1;
             }
 
-            // Pack all files directly into a single pre-sized u32 word buffer in parallel (zero temp Vec<u8>)
-            let mut words = vec![0u32; total_words];
+            // Reuse scratch buffer (avoids 96 MiB malloc/free/memset per batch) and pack directly in parallel
+            if self.words_scratch.len() < total_words {
+                self.words_scratch.resize(total_words, 0);
+            }
+            let words = &mut self.words_scratch[..total_words];
             let chunk_items = &items[start..idx];
             if chunk_items.len() >= 16 && total_words >= 65536 {
                 // Disjoint slice views per file using split_at_mut for safe lock-free parallel writes
                 let mut slice_ptrs: Vec<(&[u8], &mut [u32])> = Vec::with_capacity(chunk_items.len());
-                let mut rest = words.as_mut_slice();
+                let mut rest: &mut [u32] = words;
                 for (data, d) in chunk_items.iter().zip(descs.iter()) {
                     let wlen = (d.num_blocks as usize) * 16;
                     let (head, tail) = rest.split_at_mut(wlen);
@@ -282,21 +287,21 @@ impl GpuHasher {
                 });
             } else {
                 for (data, d) in chunk_items.iter().zip(descs.iter()) {
-                    let off = d.word_offset as usize;
+                    let off = (d.vec4_offset as usize) * 4;
                     let wlen = (d.num_blocks as usize) * 16;
                     pack_sha256_padded_words(data, &mut words[off..off + wlen]);
                 }
             }
 
-            let digests = self.dispatch_chunk(&words, &descs)?;
+            let digests = self.dispatch_chunk(total_words, &descs)?;
             results.extend(digests);
         }
         Ok(results)
     }
 
-    fn dispatch_chunk(&mut self, words: &[u32], descs: &[FileDesc]) -> Result<Vec<String>> {
+    fn dispatch_chunk(&mut self, total_words: usize, descs: &[FileDesc]) -> Result<Vec<String>> {
         let count = descs.len();
-        let data_bytes_slice: &[u8] = bytemuck::cast_slice(words);
+        let data_bytes_slice: &[u8] = bytemuck::cast_slice(&self.words_scratch[..total_words]);
         let desc_bytes_slice: &[u8] = bytemuck::cast_slice(descs);
         let out_size = (count * 8 * std::mem::size_of::<u32>()) as u64;
 
@@ -306,6 +311,7 @@ impl GpuHasher {
             out_size,
         );
         let bufs = self.buffers.as_ref().unwrap();
+        let data_bytes_slice: &[u8] = bytemuck::cast_slice(&self.words_scratch[..total_words]);
 
         self.queue.write_buffer(&bufs.data_buf, 0, data_bytes_slice);
         self.queue.write_buffer(&bufs.desc_buf, 0, desc_bytes_slice);
@@ -322,7 +328,7 @@ impl GpuHasher {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bufs.bind_group, &[]);
-            let workgroups = ((count as u32) + 63) / 64;
+            let workgroups = ((count as u32) + 127) / 128;
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&bufs.out_buf, 0, &bufs.staging_buf, 0, out_size);
@@ -369,8 +375,10 @@ fn pack_sha256_padded_words(data: &[u8], dst: &mut [u32]) {
     tail[rem] = 0x80;
     dst[full_words] = u32::from_be_bytes(tail);
 
-    let bit_len: u64 = (data.len() as u64) * 8;
     let n = dst.len();
+    dst[full_words + 1..n - 2].fill(0);
+
+    let bit_len: u64 = (data.len() as u64) * 8;
     dst[n - 2] = (bit_len >> 32) as u32;
     dst[n - 1] = bit_len as u32;
 }

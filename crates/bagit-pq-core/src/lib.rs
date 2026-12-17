@@ -429,23 +429,59 @@ pub fn hash_bytes_selected(data: &[u8], sel: HashSelection) -> MultiDigest {
     }
 }
 
-/// High-throughput file hasher:
-/// - Small files (<= 256 KiB): direct single read (no 2 MiB buffer allocation overhead).
-/// - BLAKE3-only large files: `blake3::Hasher::update_mmap_rayon` (zero-copy multi-core SIMD).
-/// - Large files (>= 2 MiB) when `mmap` is enabled: zero-copy `memmap2` + barrier-free parallel
-///   multi-algorithm hashing (falls back cleanly to double-buffered streaming if `mmap` fails).
-pub fn hash_file_selected(path: &Path, sel: HashSelection) -> Result<MultiDigest, BagPqError> {
-    let meta = std::fs::metadata(path)?;
-    let len = meta.len();
+#[cfg(windows)]
+fn open_sequential(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)
+}
 
+#[cfg(not(windows))]
+fn open_sequential(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+thread_local! {
+    static SMALL_FILE_BUF: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::with_capacity(256 * 1024));
+}
+
+/// High-throughput file hasher when file length is already known (e.g. from `WalkDir`),
+/// eliminating redundant `stat()` syscalls and per-file heap allocations on small files:
+/// - Files <= 1 MiB: thread-local recycled scratch buffer + sequential scan hint (zero `malloc`/thread spawn).
+/// - BLAKE3-only large files (> 1 MiB): `blake3::Hasher::update_mmap_rayon` (zero-copy multi-core SIMD).
+/// - Large files (> 1 MiB) when `mmap` is enabled: zero-copy `memmap2` + barrier-free parallel multi-hashing.
+pub fn hash_file_with_len(
+    path: &Path,
+    len: u64,
+    sel: HashSelection,
+) -> Result<MultiDigest, BagPqError> {
     if len == 0 {
         return Ok(hash_bytes_selected(&[], sel));
     }
 
-    // Small file fast path: single read into exact-sized buffer
-    if len <= 256 * 1024 {
-        let bytes = std::fs::read(path)?;
-        return Ok(hash_bytes_selected(&bytes, sel));
+    // Small & medium file fast path (<= 1 MiB): reuse thread-local buffer, zero extra stat()/malloc/thread spawn.
+    // Move the buffer out via `take()` before hashing so nested `rayon::scope` work-stealing is 100% re-entrancy safe.
+    if len <= 1024 * 1024 {
+        let mut file = open_sequential(path)?;
+        let mut buf = SMALL_FILE_BUF.with(|cell| cell.take());
+        buf.clear();
+        let target = len as usize;
+        if buf.capacity() < target {
+            buf.reserve(target);
+        }
+        let read_res = file.read_to_end(&mut buf);
+        let out = read_res.map(|_| hash_bytes_selected(&buf, sel));
+        SMALL_FILE_BUF.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if buf.capacity() > slot.capacity() {
+                *slot = buf;
+            }
+        });
+        return Ok(out?);
     }
 
     // BLAKE3-only zero-copy mmap + rayon fast path
@@ -466,10 +502,10 @@ pub fn hash_file_selected(path: &Path, sel: HashSelection) -> Result<MultiDigest
         }
     }
 
-    // Large file zero-copy mmap path: avoids read() syscalls, user-space copies, and 2 MiB barriers
+    // Large file zero-copy mmap path (> 1 MiB): avoids read() syscalls, user-space copies, and chunk barriers
     #[cfg(feature = "mmap")]
-    if len >= 2 * 1024 * 1024 {
-        if let Ok(file) = std::fs::File::open(path) {
+    {
+        if let Ok(file) = open_sequential(path) {
             // SAFETY: Mapping is read-only for archival payload hashing. If the file cannot be
             // mapped (special file, pipe, network mount), we fall back cleanly to streaming I/O.
             if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
@@ -480,9 +516,19 @@ pub fn hash_file_selected(path: &Path, sel: HashSelection) -> Result<MultiDigest
         }
     }
 
-    // Fallback: double-buffered streaming I/O (overlaps disk reads with CPU hashing)
-    let file = std::fs::File::open(path)?;
-    hash_reader_double_buffered(file, sel)
+    // Fallback: double-buffered streaming only for large unmappable files (>= 4 MiB)
+    let file = open_sequential(path)?;
+    if len >= 4 * 1024 * 1024 {
+        hash_reader_double_buffered(file, sel)
+    } else {
+        hash_reader_selected(file, sel)
+    }
+}
+
+/// High-throughput file hasher (queries file length automatically).
+pub fn hash_file_selected(path: &Path, sel: HashSelection) -> Result<MultiDigest, BagPqError> {
+    let len = std::fs::metadata(path)?.len();
+    hash_file_with_len(path, len, sel)
 }
 
 /// Double-buffered streaming multi-hasher: overlaps `Read` I/O on a background reader thread
@@ -787,9 +833,20 @@ pub fn format_bag_info(
 
 /// Format RFC 8493 manifest (`manifest-<alg>.txt` or `tagmanifest-<alg>.txt`) with percent-encoding.
 pub fn format_manifest(entries: &[(String, String)]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(entries.len() * 160);
     for (digest, path) in entries {
-        out.push_str(&format!("{digest}  {}\n", encode_manifest_path(path)));
+        out.push_str(digest);
+        out.push_str("  ");
+        for ch in path.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                '\n' => out.push_str("%0A"),
+                '\r' => out.push_str("%0D"),
+                '\\' => out.push('/'),
+                _ => out.push(ch),
+            }
+        }
+        out.push('\n');
     }
     out
 }

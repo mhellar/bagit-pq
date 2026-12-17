@@ -11,6 +11,7 @@ default = []
 parallel = ["dep:rayon", "blake3/rayon"]
 mmap = ["dep:memmap2", "blake3/mmap"]
 asm = ["sha3/asm", "sha1/asm", "dep:keccak-asm"]
+wasm-simd = ["blake3/wasm32_simd"]
 
 [dependencies]
 base64 = "0.22"

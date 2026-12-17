@@ -16,8 +16,10 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             asset: macos-arm64
+            rustflags: "-C target-feature=+sha3"
           - target: x86_64-apple-darwin
             asset: macos-x86_64
+            rustflags: ""
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +27,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Build bagit-pq (${{ matrix.target }})
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release -p bagit-pq-cli --target ${{ matrix.target }}
       - name: Upload macOS binary to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
