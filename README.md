@@ -19,6 +19,7 @@ Built for museum time-based media conservators, digital archivists, and artists 
   - **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** — stateless hash-based signatures (Level 5 / 256-bit PQ security, chosen with long horizons in mind)
   - **NIST FIPS 204 (`ML-DSA-87`)** — module-lattice signatures (Level 5 / 256-bit PQ security, fast in native & browser)
   - **Fail-closed verification:** passing `--pubkey` (or declaring `Post-Quantum-PubKey-SHA512` in `bag-info.txt`) rejects stripped signatures, stripped Merkle manifests, wrong keys, and algorithm mismatches.
+- **Cross-platform GPU Compute (`--gpu`):** Built-in `wgpu` WGSL compute shader (works natively across **DX12, Vulkan, and Metal** on NVIDIA, AMD, Intel, and Apple Silicon — zero CUDA required) for batched parallel SHA-256 hashing of large multi-file archives (e.g. DPX/EXR cinema sequences, photo archives), with automatic NIST FIPS 180-4 self-test on startup and transparent CPU `rayon` fallback for headless servers or giant single files (`> 4 MiB`).
 - **WebAssembly (`wasm32`) Browser Studio (`web/index.html`):** Run the exact same Rust core 100% locally in Chrome/Firefox/Safari — files never leave the user's machine.
 
 ## CLI Quickstart
@@ -38,9 +39,11 @@ bagit-pq create ./artwork_master \
 # 3. Validate (full cryptographic + fail-closed PQC check)
 bagit-pq validate ./artwork_master --pubkey ./keys/studio.pub.json
 
-# 4. Fast & completeness validation modes (just like bagit.py)
+# 4. Fast, completeness & GPU-accelerated validation modes
 bagit-pq validate --fast ./artwork_master
 bagit-pq validate --completeness-only ./artwork_master
+bagit-pq --gpu create --classic-only --sha256 ./dpx_sequence   # WGSL GPU batch SHA-256
+bagit-pq --gpu validate ./dpx_sequence                         # verify on DX12 / Vulkan / Metal GPU
 
 # 5. Update metadata / re-bag in place (bagit.py --save)
 bagit-pq update ./artwork_master --contact-email "mark@hellarstudios.com" --sign ./keys/studio.key.json

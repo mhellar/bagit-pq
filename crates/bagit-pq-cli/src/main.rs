@@ -1,9 +1,11 @@
+mod gpu;
+
 use anyhow::{anyhow, bail, Context, Result};
 use bagit_pq_core::{
     build_merkle_manifest, format_bag_info_pairs, format_bagit_txt, format_fetch_txt,
-    format_manifest, hash_reader, keygen, parse_bag_info, parse_bagit_txt, parse_fetch_txt,
-    parse_manifest, sign_bytes, verify_bytes, FetchEntry, HashAlg, MerkleManifest, PayloadEntry,
-    PqcAlg, PqcKeypairFile, PqcPublicKeyFile, PqcSignatureFile,
+    format_manifest, hash_bytes, hash_reader, keygen, parse_bag_info, parse_bagit_txt,
+    parse_fetch_txt, parse_manifest, sign_bytes, verify_bytes, FetchEntry, HashAlg,
+    MerkleManifest, PayloadEntry, PqcAlg, PqcKeypairFile, PqcPublicKeyFile, PqcSignatureFile,
 };
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
@@ -24,6 +26,10 @@ struct Cli {
     /// Number of parallel worker threads (equivalent to bagit.py --processes)
     #[arg(long, global = true)]
     processes: Option<usize>,
+
+    /// Enable cross-platform GPU compute acceleration (wgpu: DX12 / Vulkan / Metal) for batched SHA-256
+    #[arg(long, global = true)]
+    gpu: bool,
 
     #[command(subcommand)]
     cmd: Commands,
@@ -318,8 +324,11 @@ fn write_bag_manifests_and_tags(
     classic_only: bool,
     sign_key: Option<&Path>,
     merged_info_tags: Vec<(String, String)>,
-) -> Result<MerkleManifest> {
-    let merkle = build_merkle_manifest(entries.to_vec())?;
+) -> Result<(usize, u64, Option<String>)> {
+    let mut sorted_entries = entries.to_vec();
+    sorted_entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let payload_files = sorted_entries.len();
+    let payload_bytes: u64 = sorted_entries.iter().map(|e| e.bytes).sum();
     let mut tag_files: BTreeSet<String> = BTreeSet::new();
 
     // Remove stale manifest-*.txt / tagmanifest-*.txt that aren't in `algs`
@@ -332,8 +341,7 @@ fn write_bag_manifests_and_tags(
 
     // Write RFC 8493 payload manifests
     for alg in algs {
-        let lines: Vec<(String, String)> = merkle
-            .entries
+        let lines: Vec<(String, String)> = sorted_entries
             .iter()
             .map(|e| (e.get_hash(*alg).to_string(), e.path.clone()))
             .collect();
@@ -346,11 +354,11 @@ fn write_bag_manifests_and_tags(
         ("Bagging-Date".into(), Utc::now().format("%Y-%m-%d").to_string()),
         (
             "Payload-Oxum".into(),
-            format!("{}.{}", merkle.payload_bytes, merkle.payload_files),
+            format!("{payload_bytes}.{payload_files}"),
         ),
         (
             "Bag-Size".into(),
-            format!("{:.2} MB", (merkle.payload_bytes as f64) / (1024.0 * 1024.0)),
+            format!("{:.2} MB", (payload_bytes as f64) / (1024.0 * 1024.0)),
         ),
         (
             "Bag-Software-Agent".into(),
@@ -361,7 +369,9 @@ fn write_bag_manifests_and_tags(
         ),
     ];
 
+    let mut merkle_root_opt: Option<String> = None;
     if !classic_only || sign_key.is_some() {
+        let merkle = build_merkle_manifest(sorted_entries)?;
         let merkle_json = serde_json::to_string_pretty(&merkle)? + "\n";
         fs::write(dir.join("pqc-merkle.json"), &merkle_json)?;
         tag_files.insert("pqc-merkle.json".to_string());
@@ -369,6 +379,7 @@ fn write_bag_manifests_and_tags(
             "Merkle-Root-SHA3-512".into(),
             merkle.merkle_root_sha3_512.clone(),
         ));
+        merkle_root_opt = Some(merkle.merkle_root_sha3_512);
 
         if let Some(key_path) = sign_key {
             let kp: PqcKeypairFile = serde_json::from_str(
@@ -445,15 +456,136 @@ fn write_bag_manifests_and_tags(
         fs::write(dir.join(&fname), format_manifest(&lines))?;
     }
 
-    Ok(merkle)
+    Ok((payload_files, payload_bytes, merkle_root_opt))
 }
 
-fn hash_payload_parallel(bag_dir: &Path) -> Result<Vec<PayloadEntry>> {
+fn hash_payload_parallel(
+    bag_dir: &Path,
+    use_gpu: bool,
+    sha256_only: bool,
+) -> Result<Vec<PayloadEntry>> {
     let data_dir = bag_dir.join("data");
     if !data_dir.is_dir() {
         bail!("missing data/ payload directory");
     }
     let payload_paths = collect_files(&data_dir)?;
+
+    let gpu_ctx = if use_gpu {
+        match gpu::GpuHasher::try_new() {
+            Ok(g) => {
+                println!(
+                    "  ⚡ GPU compute active: {} ({}) · NIST FIPS 180-4 SHA-256 self-test PASS",
+                    g.adapter_name, g.backend_name
+                );
+                Some(g)
+            }
+            Err(e) => {
+                eprintln!("  [gpu] {e} — falling back to CPU rayon");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref gpu_hasher) = gpu_ctx {
+        let mut small_paths = Vec::new();
+        let mut large_paths = Vec::new();
+        for p in &payload_paths {
+            let len = fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX);
+            if len <= gpu::MAX_GPU_FILE_BYTES {
+                small_paths.push(p.clone());
+            } else {
+                large_paths.push(p.clone());
+            }
+        }
+
+        let mut entries: Vec<PayloadEntry> = Vec::with_capacity(payload_paths.len());
+
+        if !small_paths.is_empty() {
+            let loaded: Vec<(String, Vec<u8>)> = small_paths
+                .par_iter()
+                .map(|full| -> Result<(String, Vec<u8>)> {
+                    let bytes =
+                        fs::read(full).with_context(|| format!("reading {}", full.display()))?;
+                    let rel = to_posix_rel(bag_dir, full)?;
+                    Ok((rel, bytes))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let slices: Vec<&[u8]> = loaded.iter().map(|(_, b)| b.as_slice()).collect();
+            let gpu_t0 = Instant::now();
+            let gpu_sha256 = gpu_hasher.sha256_batch(&slices)?;
+            println!(
+                "  ⚡ GPU hashed {} file(s) ({:.2} MB) in {:.2?}",
+                loaded.len(),
+                loaded.iter().map(|(_, b)| b.len()).sum::<usize>() as f64 / (1024.0 * 1024.0),
+                gpu_t0.elapsed()
+            );
+
+            let batch_entries: Vec<PayloadEntry> = loaded
+                .into_par_iter()
+                .zip(gpu_sha256.into_par_iter())
+                .map(|((rel, bytes), sha256_gpu)| {
+                    if sha256_only {
+                        PayloadEntry {
+                            path: rel,
+                            bytes: bytes.len() as u64,
+                            md5: String::new(),
+                            sha1: String::new(),
+                            sha512: String::new(),
+                            sha3_512: String::new(),
+                            sha256: sha256_gpu,
+                            blake3: String::new(),
+                            cidv1: String::new(),
+                        }
+                    } else {
+                        let md = hash_bytes(&bytes);
+                        PayloadEntry {
+                            path: rel,
+                            bytes: md.bytes,
+                            md5: md.md5,
+                            sha1: md.sha1,
+                            sha512: md.sha512,
+                            sha3_512: md.sha3_512,
+                            sha256: sha256_gpu,
+                            blake3: md.blake3,
+                            cidv1: md.cidv1,
+                        }
+                    }
+                })
+                .collect();
+            entries.extend(batch_entries);
+        }
+
+        if !large_paths.is_empty() {
+            let large_entries: Vec<PayloadEntry> = large_paths
+                .par_iter()
+                .map(|full| -> Result<PayloadEntry> {
+                    let f =
+                        File::open(full).with_context(|| format!("opening {}", full.display()))?;
+                    let md = hash_reader(f)?;
+                    let rel = to_posix_rel(bag_dir, full)?;
+                    Ok(PayloadEntry {
+                        path: rel,
+                        bytes: md.bytes,
+                        md5: md.md5,
+                        sha1: md.sha1,
+                        sha512: md.sha512,
+                        sha3_512: md.sha3_512,
+                        sha256: md.sha256,
+                        blake3: md.blake3,
+                        cidv1: md.cidv1,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            entries.extend(large_entries);
+        }
+
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        return Ok(entries);
+    }
+
     let mut entries: Vec<PayloadEntry> = payload_paths
         .par_iter()
         .map(|full| -> Result<PayloadEntry> {
@@ -506,17 +638,19 @@ fn cmd_create(
     sign_key: Option<&Path>,
     classic_only: bool,
     info: &BagInfoArgs,
+    use_gpu: bool,
 ) -> Result<()> {
     if !dir.is_dir() {
         bail!("target is not a directory: {}", dir.display());
     }
     let algs = hash_flags.resolve(&[HashAlg::Sha512, HashAlg::Sha3_512, HashAlg::Sha256])?;
     let user_tags = info.to_pairs()?;
+    let sha256_only = classic_only && sign_key.is_none() && algs == [HashAlg::Sha256];
 
     let t0 = Instant::now();
     move_into_data_if_needed(dir)?;
-    let entries = hash_payload_parallel(dir)?;
-    let merkle = write_bag_manifests_and_tags(
+    let entries = hash_payload_parallel(dir, use_gpu, sha256_only)?;
+    let (payload_files, payload_bytes, merkle_root_opt) = write_bag_manifests_and_tags(
         dir,
         &algs,
         &entries,
@@ -526,11 +660,11 @@ fn cmd_create(
     )?;
 
     let elapsed = t0.elapsed();
-    let mb = (merkle.payload_bytes as f64) / (1024.0 * 1024.0);
+    let mb = (payload_bytes as f64) / (1024.0 * 1024.0);
     println!(
         "Bag created in {:.2?} ({} files, {:.2} MB, {:.1} MB/s)",
         elapsed,
-        merkle.payload_files,
+        payload_files,
         mb,
         if elapsed.as_secs_f64() > 0.0 {
             mb / elapsed.as_secs_f64()
@@ -545,12 +679,9 @@ fn cmd_create(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    println!(
-        "  Payload-Oxum:    {}.{}",
-        merkle.payload_bytes, merkle.payload_files
-    );
-    if !classic_only || sign_key.is_some() {
-        println!("  Merkle SHA3-512: {}", merkle.merkle_root_sha3_512);
+    println!("  Payload-Oxum:    {payload_bytes}.{payload_files}");
+    if let Some(root) = merkle_root_opt {
+        println!("  Merkle SHA3-512: {root}");
     }
     if sign_key.is_some() {
         println!("  PQC Signature:   pqc-signature.json");
@@ -563,6 +694,7 @@ fn cmd_update(
     hash_flags: &HashFlags,
     sign_key: Option<&Path>,
     info: &BagInfoArgs,
+    use_gpu: bool,
 ) -> Result<()> {
     if !dir.join("bagit.txt").is_file() || !dir.join("data").is_dir() {
         bail!("{} is not an existing BagIt directory", dir.display());
@@ -591,9 +723,10 @@ fn cmd_update(
     existing_tags.extend(new_tags);
 
     let classic_only = !dir.join("pqc-merkle.json").is_file() && sign_key.is_none();
+    let sha256_only = classic_only && algs == [HashAlg::Sha256];
     let t0 = Instant::now();
-    let entries = hash_payload_parallel(dir)?;
-    let merkle = write_bag_manifests_and_tags(
+    let entries = hash_payload_parallel(dir, use_gpu, sha256_only)?;
+    let (payload_files, payload_bytes, _) = write_bag_manifests_and_tags(
         dir,
         &algs,
         &entries,
@@ -604,9 +737,9 @@ fn cmd_update(
     println!(
         "Bag updated in {:.2?} ({} files, Payload-Oxum {}.{})",
         t0.elapsed(),
-        merkle.payload_files,
-        merkle.payload_bytes,
-        merkle.payload_files
+        payload_files,
+        payload_bytes,
+        payload_files
     );
     Ok(())
 }
@@ -616,6 +749,7 @@ fn cmd_validate(
     fast: bool,
     completeness_only: bool,
     pubkey_override: Option<&Path>,
+    use_gpu: bool,
 ) -> Result<()> {
     let t0 = Instant::now();
     let bagit_raw = fs::read_to_string(dir.join("bagit.txt"))
@@ -755,8 +889,15 @@ fn cmd_validate(
         return Ok(());
     }
 
-    // Full cryptographic validation (parallel single-pass hashing)
-    let hashed = hash_payload_parallel(dir)?;
+    // Full cryptographic validation (parallel single-pass hashing, optional GPU batch SHA-256)
+    let needs_merkle = dir.join("pqc-merkle.json").is_file()
+        || info_merkle_root.is_some()
+        || pubkey_override.is_some()
+        || info_pqc_pubkey_sha512.is_some();
+    let sha256_only = !needs_merkle
+        && payload_manifests.len() == 1
+        && payload_manifests[0].0 == HashAlg::Sha256;
+    let hashed = hash_payload_parallel(dir, use_gpu, sha256_only)?;
     let by_path: BTreeMap<String, &PayloadEntry> =
         hashed.iter().map(|e| (e.path.clone(), e)).collect();
 
@@ -820,89 +961,93 @@ fn cmd_validate(
     }
 
     // 4. Verify SHA3-512 Merkle root & NIST PQC signature (fail-closed against stripping)
-    let recomputed = build_merkle_manifest(hashed.clone())?;
     let merkle_path = dir.join("pqc-merkle.json");
     let sig_path = dir.join("pqc-signature.json");
     let mut merkle_verified = false;
     let require_sig = pubkey_override.is_some() || info_pqc_pubkey_sha512.is_some();
 
-    if let Some(ref declared_root) = info_merkle_root {
-        if declared_root != &recomputed.merkle_root_sha3_512 {
-            errors.push(format!(
-                "BAG-INFO MERKLE ROOT MISMATCH: declared {}, recomputed {}",
-                declared_root, recomputed.merkle_root_sha3_512
-            ));
-        }
-    }
-
-    if !merkle_path.is_file() {
-        if require_sig || sig_path.is_file() {
-            errors.push(
-                "MISSING pqc-merkle.json (required for signature verification)".to_string(),
-            );
-        }
-    } else {
-        let raw = fs::read(&merkle_path)?;
-        let recorded: MerkleManifest = serde_json::from_slice(&raw)?;
-        if recorded.merkle_root_sha3_512 != recomputed.merkle_root_sha3_512 {
-            errors.push(format!(
-                "MERKLE ROOT MISMATCH: recorded {}, recomputed {}",
-                recorded.merkle_root_sha3_512, recomputed.merkle_root_sha3_512
-            ));
-        } else {
-            merkle_verified = true;
+    if needs_merkle {
+        let recomputed = build_merkle_manifest(hashed.clone())?;
+        if let Some(ref declared_root) = info_merkle_root {
+            if declared_root != &recomputed.merkle_root_sha3_512 {
+                errors.push(format!(
+                    "BAG-INFO MERKLE ROOT MISMATCH: declared {}, recomputed {}",
+                    declared_root, recomputed.merkle_root_sha3_512
+                ));
+            }
         }
 
-        if !sig_path.is_file() {
-            if require_sig {
+        if !merkle_path.is_file() {
+            if require_sig || sig_path.is_file() {
                 errors.push(
-                    "MISSING pqc-signature.json (signature stripped or absent while verification required)"
-                        .to_string(),
+                    "MISSING pqc-merkle.json (required for signature verification)".to_string(),
                 );
             }
         } else {
-            let sig: PqcSignatureFile = serde_json::from_str(&fs::read_to_string(&sig_path)?)?;
-            let mut alg_ok = true;
-            let pinned_pk = if let Some(pk_path) = pubkey_override {
-                let pf: PqcPublicKeyFile = serde_json::from_str(&fs::read_to_string(pk_path)?)?;
-                if pf.algorithm != sig.algorithm {
-                    errors.push(format!(
-                        "PQC ALGORITHM MISMATCH: pinned pubkey is {:?}, signature is {:?}",
-                        pf.algorithm, sig.algorithm
-                    ));
-                    alg_ok = false;
-                }
-                if let Some(ref declared_pk) = info_pqc_pubkey_sha512 {
-                    if declared_pk != &pf.public_key_sha512 {
-                        errors.push(format!(
-                            "PQC PUBKEY MISMATCH: bag-info declares {}, pinned pubkey is {}",
-                            declared_pk, pf.public_key_sha512
-                        ));
-                    }
-                }
-                Some(pf.public_key_b64)
+            let raw = fs::read(&merkle_path)?;
+            let recorded: MerkleManifest = serde_json::from_slice(&raw)?;
+            if recorded.merkle_root_sha3_512 != recomputed.merkle_root_sha3_512 {
+                errors.push(format!(
+                    "MERKLE ROOT MISMATCH: recorded {}, recomputed {}",
+                    recorded.merkle_root_sha3_512, recomputed.merkle_root_sha3_512
+                ));
             } else {
-                if let Some(ref declared_pk) = info_pqc_pubkey_sha512 {
-                    if declared_pk != &sig.public_key_sha512 {
-                        errors.push(format!(
-                            "PQC PUBKEY MISMATCH: bag-info declares {}, signature uses {}",
-                            declared_pk, sig.public_key_sha512
-                        ));
-                    }
-                }
-                None
-            };
+                merkle_verified = true;
+            }
 
-            if alg_ok {
-                let ok = verify_bytes(&sig, &raw, pinned_pk.as_deref())?;
-                if !ok {
-                    errors.push(format!("PQC SIGNATURE INVALID ({})", sig.standard));
-                } else {
-                    println!(
-                        "  ✓ PQC Signature PASS ({}, pubkey sha512: {}…)",
-                        sig.standard,
-                        &sig.public_key_sha512[..16]
+            if !sig_path.is_file() {
+                if require_sig {
+                    errors.push(
+                        "MISSING pqc-signature.json (signature stripped or absent while verification required)"
+                            .to_string(),
                     );
+                }
+            } else {
+                let sig: PqcSignatureFile =
+                    serde_json::from_str(&fs::read_to_string(&sig_path)?)?;
+                let mut alg_ok = true;
+                let pinned_pk = if let Some(pk_path) = pubkey_override {
+                    let pf: PqcPublicKeyFile =
+                        serde_json::from_str(&fs::read_to_string(pk_path)?)?;
+                    if pf.algorithm != sig.algorithm {
+                        errors.push(format!(
+                            "PQC ALGORITHM MISMATCH: pinned pubkey is {:?}, signature is {:?}",
+                            pf.algorithm, sig.algorithm
+                        ));
+                        alg_ok = false;
+                    }
+                    if let Some(ref declared_pk) = info_pqc_pubkey_sha512 {
+                        if declared_pk != &pf.public_key_sha512 {
+                            errors.push(format!(
+                                "PQC PUBKEY MISMATCH: bag-info declares {}, pinned pubkey is {}",
+                                declared_pk, pf.public_key_sha512
+                            ));
+                        }
+                    }
+                    Some(pf.public_key_b64)
+                } else {
+                    if let Some(ref declared_pk) = info_pqc_pubkey_sha512 {
+                        if declared_pk != &sig.public_key_sha512 {
+                            errors.push(format!(
+                                "PQC PUBKEY MISMATCH: bag-info declares {}, signature uses {}",
+                                declared_pk, sig.public_key_sha512
+                            ));
+                        }
+                    }
+                    None
+                };
+
+                if alg_ok {
+                    let ok = verify_bytes(&sig, &raw, pinned_pk.as_deref())?;
+                    if !ok {
+                        errors.push(format!("PQC SIGNATURE INVALID ({})", sig.standard));
+                    } else {
+                        println!(
+                            "  ✓ PQC Signature PASS ({}, pubkey sha512: {}…)",
+                            sig.standard,
+                            &sig.public_key_sha512[..16]
+                        );
+                    }
                 }
             }
         }
@@ -1102,19 +1247,19 @@ fn main() -> Result<()> {
             sign,
             classic_only,
             info,
-        } => cmd_create(&dir, &hash_flags, sign.as_deref(), classic_only, &info),
+        } => cmd_create(&dir, &hash_flags, sign.as_deref(), classic_only, &info, cli.gpu),
         Commands::Validate {
             dir,
             fast,
             completeness_only,
             pubkey,
-        } => cmd_validate(&dir, fast, completeness_only, pubkey.as_deref()),
+        } => cmd_validate(&dir, fast, completeness_only, pubkey.as_deref(), cli.gpu),
         Commands::Update {
             dir,
             hash_flags,
             sign,
             info,
-        } => cmd_update(&dir, &hash_flags, sign.as_deref(), &info),
+        } => cmd_update(&dir, &hash_flags, sign.as_deref(), &info, cli.gpu),
         Commands::Fetch {
             dir,
             generate,
