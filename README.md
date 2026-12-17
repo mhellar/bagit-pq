@@ -1,58 +1,55 @@
 # bagit-pq
 
-**Modern RFC 8493 BagIt rebuilt in Rust + WebAssembly with parallel 512-bit multi-hashing, SHA3-512 Merkle roots, IPLD CIDv1 content addressing, and NIST Post-Quantum Cryptography (FIPS 205 & FIPS 204).**
+**Drop-in modern RFC 8493 BagIt (`bagit-python` replacement) rebuilt in Rust + WebAssembly with parallel multi-hashing, legacy MD5/SHA-1 bag compatibility, SHA3-512 Merkle roots, IPLD CIDv1, and NIST Post-Quantum Cryptography (FIPS 205 & FIPS 204).**
 
 Built for museum time-based media conservators, digital archivists, and artists who need fast, zero-dependency, long-horizon archival packaging without blockchains, tokens, or Python environment headaches.
 
-## Highlights
-- **Strict RFC 8493 BagIt 1.0 compatibility:** Produces standard `bagit.txt`, `bag-info.txt` (`Payload-Oxum`), `data/`, `manifest-*.txt`, and `tagmanifest-*.txt` compatible with Archivematica, Preservica, Fedora, and DSpace.
-- **Single-pass parallel multi-hashing (`rayon`):** Reads large video masters (ProRes / FFV1 / MP4) from disk once and computes **SHA-512**, **SHA3-512**, **SHA-256**, **BLAKE3**, and **CIDv1** simultaneously across all CPU cores.
+## Complete RFC 8493 + `bagit-python` Parity
+- **All standard & legacy hashes in a single parallel disk read (`--processes N`):** `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3` (defaults to modern `sha512,sha3-512,sha256` on create; automatically verifies legacy `md5` / `sha1` bags from 2005–2020).
+- **Full RFC 8493 BagIt 1.0 compliance:**
+  - `bagit.txt` declaration validation (`BagIt-Version`, `Tag-File-Character-Encoding`)
+  - `bag-info.txt` multi-line folded values, repeated tags, `Payload-Oxum`, `Bag-Size`, and all 11 standard `bagit-python` metadata flags (`--source-organization`, `--organization-address`, `--contact-name`, `--contact-phone`, `--contact-email`, `--external-description`, `--external-identifier`, `--bag-group-identifier`, `--bag-count`, `--internal-sender-identifier`, `--internal-sender-description`, plus repeatable `--tag "Key: Value"`)
+  - RFC 8493 Section 2.1.3 percent-encoding/decoding (`%25`, `%0A`, `%0D`), UTF-8 BOM stripping, and GNU coreutils `*path` normalization
+  - `tagmanifest-*.txt` generation & verification covering all tag files
+  - **Holey bag (`fetch.txt`)** generation & validation (`bagit-pq fetch`)
+  - **Fast (`--fast`)** `Payload-Oxum` validation & **Completeness (`--completeness-only`)** validation without re-hashing multi-GB masters
+  - **In-place bag updates (`bagit-pq update`)** equivalent to `bagit.py --save`
+  - **`--classic-only`** mode when you want a pure classic RFC 8493 bag with no `pqc-*` tag files
 - **Pure-Rust NIST Post-Quantum Signatures (zero OpenSSL/C dependencies):**
-  - **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** — stateless hash-based signatures (Level 5 / 256-bit post-quantum security, chosen with long archival horizons in mind).
-  - **NIST FIPS 204 (`ML-DSA-87`)** — module-lattice signatures (Level 5 / 256-bit post-quantum security, ultra-fast keygen & signing).
+  - **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** — stateless hash-based signatures (Level 5 / 256-bit PQ security, chosen with long horizons in mind)
+  - **NIST FIPS 204 (`ML-DSA-87`)** — module-lattice signatures (Level 5 / 256-bit PQ security, fast in native & browser)
+  - **Fail-closed verification:** passing `--pubkey` (or declaring `Post-Quantum-PubKey-SHA512` in `bag-info.txt`) rejects stripped signatures, stripped Merkle manifests, wrong keys, and algorithm mismatches.
 - **WebAssembly (`wasm32`) Browser Studio (`web/index.html`):** Run the exact same Rust core 100% locally in Chrome/Firefox/Safari — files never leave the user's machine.
-
-## Workspace Layout
-- `crates/bagit-pq-core` — Pure-Rust RFC 8493 BagIt, multi-hasher, SHA3-512 Merkle tree, CIDv1, and FIPS 205 / FIPS 204 library
-- `crates/bagit-pq-cli` — Multi-threaded native `bagit-pq` CLI (`keygen`, `create`, `verify`, `diff`)
-- `crates/bagit-pq-wasm` — `wasm-bindgen` WebAssembly bindings (`web/pkg/`)
-- `web/index.html` — Zero-install Browser BagIt + PQC Studio
-
-## Download
-Prebuilt `bagit-pq` binaries for Linux, macOS (Intel and Apple silicon) and Windows are on the [Releases page](https://github.com/mhellar/bagit-pq/releases), along with a `SHA256SUMS` file. They are not code-signed, so macOS and Windows may warn the first time you run one.
 
 ## CLI Quickstart
 ```bash
 # 1. Generate a NIST FIPS 205 (SLH-DSA-SHAKE-256s) or FIPS 204 (ML-DSA-87) keypair
 bagit-pq keygen --alg slh-dsa-shake-256s --out ./keys/studio
-# (Keep studio.key.json offline; publish studio.pub.json & its SHA-512 fingerprint out-of-band)
 
-# 2. Bag a directory in-place with parallel multi-hashing + PQC signature
+# 2. Bag a directory (classic bagit-python flags + modern PQC)
 bagit-pq create ./artwork_master \
-  --hashes sha512,sha3-512,sha256,blake3 \
+  --processes 8 \
+  --sha512 --sha3-512 --sha256 \
   --sign ./keys/studio.key.json \
-  --source-org "Hellar Studios LLC"
+  --source-organization "Hellar Studios LLC" \
+  --contact-name "Mark Hellar" \
+  --external-description "Master exhibition files"
 
-# 3. Verify RFC 8493 payload manifests, tagmanifests, Payload-Oxum, Merkle root & PQC signature
-bagit-pq verify ./artwork_master --pubkey ./keys/studio.pub.json
+# 3. Validate (full cryptographic + fail-closed PQC check)
+bagit-pq validate ./artwork_master --pubkey ./keys/studio.pub.json
 
-# 4. Fast fixity audit (modified / missing / untracked files)
+# 4. Fast & completeness validation modes (just like bagit.py)
+bagit-pq validate --fast ./artwork_master
+bagit-pq validate --completeness-only ./artwork_master
+
+# 5. Update metadata / re-bag in place (bagit.py --save)
+bagit-pq update ./artwork_master --contact-email "mark@hellarstudios.com" --sign ./keys/studio.key.json
+
+# 6. Holey bags (fetch.txt), bag inspection, and fixity diff
+bagit-pq fetch ./artwork_master --generate https://archive.example.org/bags/001
+bagit-pq info ./artwork_master --json
 bagit-pq diff ./artwork_master
 ```
 
-## Build from Source
-```bash
-# Run unit tests
-cargo test --workspace
-
-# Build native CLI
-cargo build --release -p bagit-pq-cli
-
-# Build WebAssembly bundle for web/index.html
-rustup target add wasm32-unknown-unknown
-cargo build --release -p bagit-pq-wasm --target wasm32-unknown-unknown
-wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/bagit_pq_wasm.wasm
-```
-
 ## License
-Dual-licensed under **MIT OR Apache-2.0**. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+Dual-licensed under **MIT OR Apache-2.0**.

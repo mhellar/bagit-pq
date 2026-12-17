@@ -5,6 +5,9 @@ export const build_bag_files_json: (a: number, b: number, c: number, d: number, 
 export const build_merkle_json: (a: number, b: number) => [number, number, number, number];
 export const hash_bytes_json: (a: number, b: number) => [number, number, number, number];
 export const keygen_pqc_json: (a: number, b: number) => [number, number, number, number];
+export const parse_bag_info_json: (a: number, b: number) => [number, number, number, number];
+export const parse_bagit_txt_json: (a: number, b: number) => [number, number, number, number];
+export const parse_fetch_txt_json: (a: number, b: number) => [number, number, number, number];
 export const parse_manifest_json: (a: number, b: number) => [number, number, number, number];
 export const sign_pqc_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const verify_pqc: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];

@@ -1,7 +1,7 @@
 /* @ts-self-types="./bagit_pq_wasm.d.ts" */
 
 /**
- * Generate RFC 8493 bagit.txt + bag-info.txt + manifest texts from entries JSON.
+ * Generate RFC 8493 bagit.txt + bag-info.txt + manifest texts (incl. legacy MD5/SHA-1) from entries JSON.
  * @param {string} entries_json
  * @param {string} bagging_date
  * @param {string} source_org
@@ -67,7 +67,7 @@ export function build_merkle_json(entries_json) {
 }
 
 /**
- * Compute SHA-512, SHA3-512, SHA-256, BLAKE3, and CIDv1 in a single WASM pass.
+ * Compute MD5, SHA-1, SHA-256, SHA-512, SHA3-512, BLAKE3, and CIDv1 in a single WASM pass.
  * @param {Uint8Array | number[]} data
  * @returns {string}
  */
@@ -104,6 +104,84 @@ export function keygen_pqc_json(alg) {
         const ptr0 = passStringToWasm0(alg, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.keygen_pqc_json(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Parse RFC 8493 folded bag-info.txt into a JSON array of [key, value] pairs.
+ * @param {string} text
+ * @returns {string}
+ */
+export function parse_bag_info_json(text) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.parse_bag_info_json(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Parse RFC 8493 bagit.txt into JSON { version, encoding }.
+ * @param {string} text
+ * @returns {string}
+ */
+export function parse_bagit_txt_json(text) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.parse_bagit_txt_json(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Parse RFC 8493 fetch.txt into JSON array of { url, length, path }.
+ * @param {string} text
+ * @returns {string}
+ */
+export function parse_fetch_txt_json(text) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.parse_fetch_txt_json(ptr0, len0);
         var ptr2 = ret[0];
         var len2 = ret[1];
         if (ret[3]) {

@@ -4,7 +4,9 @@ use fips204::ml_dsa_87;
 use fips204::traits::{SerDes as SerDes204, Signer as Signer204, Verifier as Verifier204};
 use fips205::slh_dsa_shake_256s;
 use fips205::traits::{SerDes as SerDes205, Signer as Signer205, Verifier as Verifier205};
+use md5::Md5;
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use sha3::Sha3_512;
 use std::collections::BTreeMap;
@@ -26,36 +28,48 @@ pub enum BagPqError {
     Crypto(String),
     #[error("invalid manifest line: {0}")]
     ManifestFormat(String),
+    #[error("invalid bagit.txt: {0}")]
+    BagItFormat(String),
+    #[error("invalid bag-info.txt line: {0}")]
+    BagInfoFormat(String),
+    #[error("invalid fetch.txt line: {0}")]
+    FetchFormat(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HashAlg {
+    Md5,
+    Sha1,
+    Sha256,
     Sha512,
     Sha3_512,
-    Sha256,
     Blake3,
 }
 
 impl HashAlg {
     pub fn as_bagit_name(&self) -> &'static str {
         match self {
+            HashAlg::Md5 => "md5",
+            HashAlg::Sha1 => "sha1",
+            HashAlg::Sha256 => "sha256",
             HashAlg::Sha512 => "sha512",
             HashAlg::Sha3_512 => "sha3-512",
-            HashAlg::Sha256 => "sha256",
             HashAlg::Blake3 => "blake3",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self, BagPqError> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "md5" | "md-5" => Ok(HashAlg::Md5),
+            "sha1" | "sha-1" => Ok(HashAlg::Sha1),
+            "sha256" | "sha-256" => Ok(HashAlg::Sha256),
             "sha512" | "sha-512" => Ok(HashAlg::Sha512),
             "sha3-512" | "sha3_512" | "sha3512" => Ok(HashAlg::Sha3_512),
-            "sha256" | "sha-256" => Ok(HashAlg::Sha256),
             "blake3" => Ok(HashAlg::Blake3),
             other => Err(BagPqError::UnsupportedHash(other.to_string())),
         }
@@ -95,13 +109,16 @@ impl PqcAlg {
     }
 }
 
-/// All four cryptographic digests computed in a single pass over the bytes.
+/// All six cryptographic digests (legacy RFC 8493 MD5/SHA-1 + modern SHA-256/SHA-512/SHA3-512/BLAKE3)
+/// computed in a single streaming pass over the bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiDigest {
     pub bytes: u64,
+    pub md5: String,
+    pub sha1: String,
+    pub sha256: String,
     pub sha512: String,
     pub sha3_512: String,
-    pub sha256: String,
     pub blake3: String,
     pub cidv1: String,
 }
@@ -109,9 +126,11 @@ pub struct MultiDigest {
 impl MultiDigest {
     pub fn get(&self, alg: HashAlg) -> &str {
         match alg {
+            HashAlg::Md5 => &self.md5,
+            HashAlg::Sha1 => &self.sha1,
+            HashAlg::Sha256 => &self.sha256,
             HashAlg::Sha512 => &self.sha512,
             HashAlg::Sha3_512 => &self.sha3_512,
-            HashAlg::Sha256 => &self.sha256,
             HashAlg::Blake3 => &self.blake3,
         }
     }
@@ -127,9 +146,11 @@ pub fn cidv1_from_sha3_512(digest: &[u8; 64]) -> String {
 
 /// Single-pass streaming multi-hasher over any `Read` source (ideal for multi-GB video masters).
 pub fn hash_reader<R: Read>(mut reader: R) -> Result<MultiDigest, BagPqError> {
+    let mut hmd5 = Md5::new();
+    let mut hsha1 = Sha1::new();
+    let mut h256 = Sha256::new();
     let mut h512 = Sha512::new();
     let mut h3 = Sha3_512::new();
-    let mut h256 = Sha256::new();
     let mut hb3 = blake3::Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
@@ -140,23 +161,29 @@ pub fn hash_reader<R: Read>(mut reader: R) -> Result<MultiDigest, BagPqError> {
             break;
         }
         let slice = &buf[..n];
+        hmd5.update(slice);
+        hsha1.update(slice);
+        h256.update(slice);
         h512.update(slice);
         h3.update(slice);
-        h256.update(slice);
         hb3.update(slice);
         total += n as u64;
     }
 
+    let dmd5 = hmd5.finalize();
+    let dsha1 = hsha1.finalize();
+    let d256 = h256.finalize();
     let d512 = h512.finalize();
     let d3: [u8; 64] = h3.finalize().into();
-    let d256 = h256.finalize();
     let db3 = hb3.finalize();
 
     Ok(MultiDigest {
         bytes: total,
+        md5: hex::encode(dmd5),
+        sha1: hex::encode(dsha1),
+        sha256: hex::encode(d256),
         sha512: hex::encode(d512),
         sha3_512: hex::encode(d3),
-        sha256: hex::encode(d256),
         blake3: db3.to_hex().to_string(),
         cidv1: cidv1_from_sha3_512(&d3),
     })
@@ -164,29 +191,307 @@ pub fn hash_reader<R: Read>(mut reader: R) -> Result<MultiDigest, BagPqError> {
 
 /// Single-pass multi-hash over an in-memory slice (used in WASM & tests).
 pub fn hash_bytes(data: &[u8]) -> MultiDigest {
+    let dmd5 = Md5::digest(data);
+    let dsha1 = Sha1::digest(data);
+    let d256 = Sha256::digest(data);
     let d512 = Sha512::digest(data);
     let d3: [u8; 64] = Sha3_512::digest(data).into();
-    let d256 = Sha256::digest(data);
     let db3 = blake3::hash(data);
     MultiDigest {
         bytes: data.len() as u64,
+        md5: hex::encode(dmd5),
+        sha1: hex::encode(dsha1),
+        sha256: hex::encode(d256),
         sha512: hex::encode(d512),
         sha3_512: hex::encode(d3),
-        sha256: hex::encode(d256),
         blake3: db3.to_hex().to_string(),
         cidv1: cidv1_from_sha3_512(&d3),
     }
+}
+
+/// RFC 8493 Section 2.1.3 percent-encoding for manifest & fetch paths (% -> %25, LF -> %0A, CR -> %0D).
+pub fn encode_manifest_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            '\\' => out.push('/'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// RFC 8493 Section 2.1.3 percent-decoding for manifest & fetch paths.
+pub fn decode_manifest_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&out).replace('\\', "/");
+    decoded
+        .strip_prefix("./")
+        .unwrap_or(&decoded)
+        .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BagItDeclaration {
+    pub version: String,
+    pub encoding: String,
+}
+
+/// Validate and parse RFC 8493 Section 2.1.1 `bagit.txt`.
+pub fn parse_bagit_txt(text: &str) -> Result<BagItDeclaration, BagPqError> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut version: Option<String> = None;
+    let mut encoding: Option<String> = None;
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("BagIt-Version:") {
+            version = Some(v.trim().to_string());
+        } else if let Some(e) = trimmed.strip_prefix("Tag-File-Character-Encoding:") {
+            encoding = Some(e.trim().to_string());
+        } else {
+            return Err(BagPqError::BagItFormat(format!(
+                "unexpected line in bagit.txt: {trimmed}"
+            )));
+        }
+    }
+    let version =
+        version.ok_or_else(|| BagPqError::BagItFormat("missing BagIt-Version".into()))?;
+    let encoding = encoding
+        .ok_or_else(|| BagPqError::BagItFormat("missing Tag-File-Character-Encoding".into()))?;
+    Ok(BagItDeclaration { version, encoding })
+}
+
+/// Format RFC 8493 `bagit.txt`.
+pub fn format_bagit_txt() -> String {
+    format!("BagIt-Version: {BAGIT_VERSION}\nTag-File-Character-Encoding: UTF-8\n")
+}
+
+/// Parse RFC 8493 Section 2.2.2 `bag-info.txt` (supports repeated labels & indented folded lines).
+pub fn parse_bag_info(text: &str) -> Result<Vec<(String, String)>, BagPqError> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut tags: Vec<(String, String)> = Vec::new();
+    for raw_line in clean.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, last_val)) = tags.last_mut() {
+                if !last_val.is_empty() {
+                    last_val.push(' ');
+                }
+                last_val.push_str(line.trim());
+                continue;
+            } else {
+                return Err(BagPqError::BagInfoFormat(format!(
+                    "indented continuation before any tag: {line}"
+                )));
+            }
+        }
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| BagPqError::BagInfoFormat(line.to_string()))?;
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(BagPqError::BagInfoFormat(line.to_string()));
+        }
+        tags.push((key.to_string(), v.trim().to_string()));
+    }
+    Ok(tags)
+}
+
+/// Format RFC 8493 `bag-info.txt` preserving tag order and sanitizing newlines via RFC 8493 folding.
+pub fn format_bag_info_pairs(tags: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (k, v) in tags {
+        let folded = v.replace("\r\n", "\n").replace('\n', "\n  ");
+        out.push_str(&format!("{k}: {folded}\n"));
+    }
+    out
+}
+
+/// Convenience helper for standard + PQC `bag-info.txt`.
+pub fn format_bag_info(
+    bagging_date: &str,
+    payload_bytes: u64,
+    payload_files: usize,
+    merkle_root: &str,
+    extra_tags: &[(String, String)],
+) -> String {
+    let mut tags: Vec<(String, String)> = vec![
+        ("Bagging-Date".into(), bagging_date.to_string()),
+        (
+            "Payload-Oxum".into(),
+            format!("{payload_bytes}.{payload_files}"),
+        ),
+        (
+            "Bag-Size".into(),
+            format!("{:.2} MB", (payload_bytes as f64) / (1024.0 * 1024.0)),
+        ),
+        ("Merkle-Root-SHA3-512".into(), merkle_root.to_string()),
+        (
+            "Bag-Software-Agent".into(),
+            format!(
+                "bagit-pq/{} (Rust RFC 8493 + NIST PQC)",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ),
+    ];
+    tags.extend_from_slice(extra_tags);
+    format_bag_info_pairs(&tags)
+}
+
+/// Format RFC 8493 manifest (`manifest-<alg>.txt` or `tagmanifest-<alg>.txt`) with percent-encoding.
+pub fn format_manifest(entries: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (digest, path) in entries {
+        out.push_str(&format!("{digest}  {}\n", encode_manifest_path(path)));
+    }
+    out
+}
+
+/// Parse RFC 8493 manifest lines (`<hex><whitespace>[*]<path>`), handling BOM, `*` binary flag, and percent-decoding.
+pub fn parse_manifest(text: &str) -> Result<BTreeMap<String, String>, BagPqError> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut map = BTreeMap::new();
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let digest = parts
+            .next()
+            .ok_or_else(|| BagPqError::ManifestFormat(trimmed.to_string()))?
+            .to_ascii_lowercase();
+        let raw_path = parts
+            .next()
+            .ok_or_else(|| BagPqError::ManifestFormat(trimmed.to_string()))?
+            .trim_start();
+        let raw_path = raw_path.strip_prefix('*').unwrap_or(raw_path);
+        let path = decode_manifest_path(raw_path);
+        if digest.is_empty() || path.is_empty() {
+            return Err(BagPqError::ManifestFormat(trimmed.to_string()));
+        }
+        map.insert(path, digest);
+    }
+    Ok(map)
+}
+
+/// RFC 8493 Section 2.2.3 `fetch.txt` entry (`URL LENGTH FILENAME`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchEntry {
+    pub url: String,
+    pub length: Option<u64>,
+    pub path: String,
+}
+
+pub fn parse_fetch_txt(text: &str) -> Result<Vec<FetchEntry>, BagPqError> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = Vec::new();
+    for raw_line in clean.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, char::is_whitespace);
+        let url = parts
+            .next()
+            .ok_or_else(|| BagPqError::FetchFormat(trimmed.to_string()))?
+            .trim();
+        let len_tok = parts
+            .next()
+            .ok_or_else(|| BagPqError::FetchFormat(trimmed.to_string()))?
+            .trim();
+        let raw_path = parts
+            .next()
+            .ok_or_else(|| BagPqError::FetchFormat(trimmed.to_string()))?
+            .trim_start();
+        if url.is_empty() || raw_path.is_empty() {
+            return Err(BagPqError::FetchFormat(trimmed.to_string()));
+        }
+        let length = if len_tok == "-" {
+            None
+        } else {
+            Some(
+                len_tok
+                    .parse::<u64>()
+                    .map_err(|_| BagPqError::FetchFormat(trimmed.to_string()))?,
+            )
+        };
+        out.push(FetchEntry {
+            url: url.to_string(),
+            length,
+            path: decode_manifest_path(raw_path),
+        });
+    }
+    Ok(out)
+}
+
+pub fn format_fetch_txt(entries: &[FetchEntry]) -> String {
+    let mut out = String::new();
+    for e in entries {
+        let len_str = match e.length {
+            Some(n) => n.to_string(),
+            None => "-".to_string(),
+        };
+        out.push_str(&format!(
+            "{} {} {}\n",
+            e.url,
+            len_str,
+            encode_manifest_path(&e.path)
+        ));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PayloadEntry {
     pub path: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub md5: String,
+    #[serde(default)]
+    pub sha1: String,
     pub sha512: String,
     pub sha3_512: String,
     pub sha256: String,
     pub blake3: String,
     pub cidv1: String,
+}
+
+impl PayloadEntry {
+    pub fn get_hash(&self, alg: HashAlg) -> &str {
+        match alg {
+            HashAlg::Md5 => &self.md5,
+            HashAlg::Sha1 => &self.sha1,
+            HashAlg::Sha256 => &self.sha256,
+            HashAlg::Sha512 => &self.sha512,
+            HashAlg::Sha3_512 => &self.sha3_512,
+            HashAlg::Blake3 => &self.blake3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,68 +558,6 @@ pub fn build_merkle_manifest(mut entries: Vec<PayloadEntry>) -> Result<MerkleMan
         merkle_root_sha3_512: root,
         entries,
     })
-}
-
-/// Format RFC 8493 `bagit.txt`.
-pub fn format_bagit_txt() -> String {
-    format!("BagIt-Version: {BAGIT_VERSION}\nTag-File-Character-Encoding: UTF-8\n")
-}
-
-/// Format RFC 8493 `bag-info.txt`.
-pub fn format_bag_info(
-    bagging_date: &str,
-    payload_bytes: u64,
-    payload_files: usize,
-    merkle_root: &str,
-    extra_tags: &[(String, String)],
-) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("Bagging-Date: {bagging_date}\n"));
-    out.push_str(&format!("Payload-Oxum: {payload_bytes}.{payload_files}\n"));
-    out.push_str(&format!(
-        "Bag-Size: {:.2} MB\n",
-        (payload_bytes as f64) / (1024.0 * 1024.0)
-    ));
-    out.push_str(&format!("Merkle-Root-SHA3-512: {merkle_root}\n"));
-    out.push_str("Bag-Software-Agent: bagit-pq/0.1.0 (Rust RFC 8493 + NIST PQC)\n");
-    for (k, v) in extra_tags {
-        out.push_str(&format!("{k}: {v}\n"));
-    }
-    out
-}
-
-/// Format RFC 8493 manifest (`manifest-<alg>.txt` or `tagmanifest-<alg>.txt`).
-pub fn format_manifest(entries: &[(String, String)]) -> String {
-    let mut out = String::new();
-    for (digest, path) in entries {
-        out.push_str(&format!("{digest}  {path}\n"));
-    }
-    out
-}
-
-/// Parse RFC 8493 manifest lines (`<hex><whitespace><path>`).
-pub fn parse_manifest(text: &str) -> Result<BTreeMap<String, String>, BagPqError> {
-    let mut map = BTreeMap::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.splitn(2, char::is_whitespace);
-        let digest = parts
-            .next()
-            .ok_or_else(|| BagPqError::ManifestFormat(trimmed.to_string()))?
-            .to_ascii_lowercase();
-        let path = parts
-            .next()
-            .ok_or_else(|| BagPqError::ManifestFormat(trimmed.to_string()))?
-            .trim_start();
-        if digest.is_empty() || path.is_empty() {
-            return Err(BagPqError::ManifestFormat(trimmed.to_string()));
-        }
-        map.insert(path.to_string(), digest);
-    }
-    Ok(map)
 }
 
 /// Serializable NIST PQC Keypair JSON envelope (keep private key offline/local!).
@@ -484,11 +727,17 @@ mod tests {
     fn test_multihash_and_merkle() {
         let d1 = hash_bytes(b"artwork master frame 1");
         let d2 = hash_bytes(b"artwork master frame 2");
+        assert_eq!(d1.md5.len(), 32);
+        assert_eq!(d1.sha1.len(), 40);
+        assert_eq!(d1.sha256.len(), 64);
+        assert_eq!(d1.sha512.len(), 128);
         assert!(d1.cidv1.starts_with('b'));
         let entries = vec![
             PayloadEntry {
                 path: "data/a.bin".into(),
                 bytes: d1.bytes,
+                md5: d1.md5,
+                sha1: d1.sha1,
                 sha512: d1.sha512,
                 sha3_512: d1.sha3_512,
                 sha256: d1.sha256,
@@ -498,6 +747,8 @@ mod tests {
             PayloadEntry {
                 path: "data/b.bin".into(),
                 bytes: d2.bytes,
+                md5: d2.md5,
+                sha1: d2.sha1,
                 sha512: d2.sha512,
                 sha3_512: d2.sha3_512,
                 sha256: d2.sha256,
@@ -509,6 +760,39 @@ mod tests {
         assert_eq!(m.payload_files, 2);
         assert_eq!(m.merkle_depth, 1);
         assert_eq!(m.merkle_root_sha3_512.len(), 128);
+    }
+
+    #[test]
+    fn test_rfc8493_escaping_folding_and_fetch() {
+        let orig = "data/100% pure\nline2.txt";
+        let enc = encode_manifest_path(orig);
+        assert_eq!(enc, "data/100%25 pure%0Aline2.txt");
+        assert_eq!(decode_manifest_path(&enc), orig);
+
+        let manifest = format_manifest(&[("deadbeef".into(), orig.into())]);
+        let parsed = parse_manifest(&manifest).unwrap();
+        assert_eq!(parsed.get(orig).map(String::as_str), Some("deadbeef"));
+
+        let gnu_style = "0123abcd *./data/sub/file.mov\n";
+        let parsed2 = parse_manifest(gnu_style).unwrap();
+        assert_eq!(
+            parsed2.get("data/sub/file.mov").map(String::as_str),
+            Some("0123abcd")
+        );
+
+        let info = "Source-Organization: Hellar Studios LLC\nExternal-Description: First line\n  second folded line\n\tthird line\nContact-Name: Alice\nContact-Name: Bob\n";
+        let tags = parse_bag_info(info).unwrap();
+        assert_eq!(tags.len(), 4);
+        assert_eq!(tags[1].1, "First line second folded line third line");
+        assert_eq!(tags[2], ("Contact-Name".into(), "Alice".into()));
+        assert_eq!(tags[3], ("Contact-Name".into(), "Bob".into()));
+
+        let fetch_str = "https://example.org/a%20b.mov 1048576 data/a b.mov\nhttps://example.org/c.mov - data/c.mov\n";
+        let fe = parse_fetch_txt(fetch_str).unwrap();
+        assert_eq!(fe.len(), 2);
+        assert_eq!(fe[0].length, Some(1048576));
+        assert_eq!(fe[0].path, "data/a b.mov");
+        assert_eq!(fe[1].length, None);
     }
 
     #[test]

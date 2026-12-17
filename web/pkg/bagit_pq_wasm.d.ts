@@ -2,7 +2,7 @@
 /* eslint-disable */
 
 /**
- * Generate RFC 8493 bagit.txt + bag-info.txt + manifest texts from entries JSON.
+ * Generate RFC 8493 bagit.txt + bag-info.txt + manifest texts (incl. legacy MD5/SHA-1) from entries JSON.
  */
 export function build_bag_files_json(entries_json: string, bagging_date: string, source_org: string): string;
 
@@ -12,7 +12,7 @@ export function build_bag_files_json(entries_json: string, bagging_date: string,
 export function build_merkle_json(entries_json: string): string;
 
 /**
- * Compute SHA-512, SHA3-512, SHA-256, BLAKE3, and CIDv1 in a single WASM pass.
+ * Compute MD5, SHA-1, SHA-256, SHA-512, SHA3-512, BLAKE3, and CIDv1 in a single WASM pass.
  */
 export function hash_bytes_json(data: Uint8Array | number[]): string;
 
@@ -20,6 +20,21 @@ export function hash_bytes_json(data: Uint8Array | number[]): string;
  * Generate a NIST FIPS 205 (slh-dsa-shake-256s) or FIPS 204 (ml-dsa-87) keypair in the browser.
  */
 export function keygen_pqc_json(alg: string): string;
+
+/**
+ * Parse RFC 8493 folded bag-info.txt into a JSON array of [key, value] pairs.
+ */
+export function parse_bag_info_json(text: string): string;
+
+/**
+ * Parse RFC 8493 bagit.txt into JSON { version, encoding }.
+ */
+export function parse_bagit_txt_json(text: string): string;
+
+/**
+ * Parse RFC 8493 fetch.txt into JSON array of { url, length, path }.
+ */
+export function parse_fetch_txt_json(text: string): string;
 
 /**
  * Parse an RFC 8493 manifest-*.txt string into a JSON map { path: hex_digest }.
@@ -46,6 +61,9 @@ export interface InitOutput {
     readonly build_merkle_json: (a: number, b: number) => [number, number, number, number];
     readonly hash_bytes_json: (a: number, b: number) => [number, number, number, number];
     readonly keygen_pqc_json: (a: number, b: number) => [number, number, number, number];
+    readonly parse_bag_info_json: (a: number, b: number) => [number, number, number, number];
+    readonly parse_bagit_txt_json: (a: number, b: number) => [number, number, number, number];
+    readonly parse_fetch_txt_json: (a: number, b: number) => [number, number, number, number];
     readonly parse_manifest_json: (a: number, b: number) => [number, number, number, number];
     readonly sign_pqc_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly verify_pqc: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
