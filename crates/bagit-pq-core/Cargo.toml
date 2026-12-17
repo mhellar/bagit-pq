@@ -9,6 +9,8 @@ description.workspace = true
 [features]
 default = []
 parallel = ["dep:rayon", "blake3/rayon"]
+mmap = ["dep:memmap2", "blake3/mmap"]
+asm = ["sha3/asm", "sha1/asm", "dep:keccak-asm"]
 
 [dependencies]
 base64 = "0.22"
@@ -18,6 +20,7 @@ fips204 = "0.4"
 fips205 = "0.4"
 hex = "0.4"
 md-5 = "0.10"
+memmap2 = { version = "0.9", optional = true }
 rayon = { version = "1.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -25,3 +28,12 @@ sha1 = "0.10"
 sha2 = "0.10"
 sha3 = "0.10"
 thiserror = "2.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+keccak-asm = { version = "0.1", optional = true }
+
+# sha2-asm & md5-asm support Linux/macOS (including Apple Silicon ARMv8 Crypto) but not Windows;
+# on Windows x86_64, sha2 already uses runtime-dispatched SHA-NI / AVX2 intrinsics natively.
+[target.'cfg(unix)'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+md-5 = { version = "0.10", features = ["asm"] }

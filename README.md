@@ -1,14 +1,14 @@
 # bagit-pq
 
-> **Status: In active development (`v0.3.1`)** — an open-source research tool and drop-in Rust + WebAssembly replacement for the Library of Congress's archived `bagit-python` client.
+> **Status: In active development (`v0.3.2`)** — an open-source research tool and drop-in Rust + WebAssembly replacement for the Library of Congress's archived `bagit-python` client.
 
 ### Top Features
-- **Full RFC 8493 + `bagit-python` parity:** Single zero-dependency binary (Windows, macOS ARM64/Intel, Linux) supporting `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3`, `--processes`, all 11 standard `bag-info.txt` metadata flags + `--tag`, folded/repeated tags, percent-encoding, `validate --fast`, `validate --completeness-only`, `update`, `fetch`, `info [--json]`, `diff`, and `--classic-only`.
-- **Built-in NIST post-quantum keygen & fail-closed signing:** Pure-Rust **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** & **NIST FIPS 204 (`ML-DSA-87`)** key generation (`keygen`), Merkle-manifest signing (`--sign`), and fail-closed verification (`--pubkey` rejects stripped signatures, stripped Merkle manifests, wrong keys, and algorithm mismatches) — zero OpenSSL/C dependencies.
+- **Full RFC 8493 + `bagit-python` parity:** Single zero-dependency binary (`~5 MB`, Windows / macOS ARM64 & Intel / Linux) supporting `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3`, `--processes`, all 11 standard `bag-info.txt` metadata flags + `--tag`, folded/repeated tags, percent-encoding, `validate --fast`, `validate --completeness-only`, `update`, `fetch`, `info [--json]`, parallel `diff`, and `--classic-only`.
+- **Built-in NIST post-quantum keygen & fail-closed signing:** Pure-Rust **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** & **NIST FIPS 204 (`ML-DSA-87`)** key generation (`keygen`), Merkle-manifest signing (`--sign`), and fail-closed verification (`--pubkey` rejects stripped signatures, stripped Merkle manifests, wrong keys, and algorithm mismatches) — zero OpenSSL/C runtime dependencies.
 - **Quantum-resistant 512-bit fixity & content addressing:** Single-pass parallel multi-hashing (`SHA-512`, `SHA3-512`, `BLAKE3`, alongside standard `SHA-256` and legacy `MD5`/`SHA-1`), deterministic `SHA3-512` Merkle roots, and IPLD `CIDv1` identifiers.
-- **Fast multi-core CPU hashing:** Selective parallel multi-algorithm hashing (`rayon::scope` + `blake3/rayon`) reaching **`2.01 GB/s`** (`--blake3`) and **`198 MB/s`** (4 simultaneous hashes + Merkle) on a single 512 MB file on NVMe SSD.
+- **High-throughput native hashing (`v0.3.2`):** Zero-copy `mmap` (`memmap2` + `blake3::update_mmap_rayon`), barrier-free multi-algorithm parallelism, hardware assembly (`keccak-asm` + `sha2/asm` for x86_64 SHA-NI/AVX2 & Apple Silicon ARMv8 Crypto), double-buffered fallback, and largest-file-first (LPT) scheduling — reaching **`5.85 GB/s`** (`--blake3`), **`2.12 GB/s`** (multi-file `SHA-256`), and **`268 MB/s`** (4 simultaneous hashes + Merkle on a single 512 MB master).
 - **Zero-install WebAssembly studio:** Runs 100% locally in the browser ([live demo](https://hellarstudios.com/bagit-pq/)) — hash folders, generate RFC 8493 manifests, create FIPS 204/205 keys, sign, and verify without uploading files.
-- **Experimental cross-platform `--gpu` compute:** Built-in `wgpu` WGSL batched SHA-256 shader (Vulkan / DX12 / Metal) with automatic NIST self-test and CPU fallback.
+- **Experimental cross-platform `--gpu` compute:** Pipelined, bounded-RAM `wgpu` WGSL batched SHA-256 backend (Vulkan / DX12 / Metal, reusable VRAM buffers, parallel CPU word packing) reaching **`1.86–2.03 GB/s`** GPU dispatch with automatic NIST FIPS 180-4 self-test and CPU fallback.
 
 ## Complete RFC 8493 + `bagit-python` Parity
 - **All standard & legacy hashes in a single parallel disk read (`--processes N`):** `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3` (defaults to modern `sha512,sha3-512,sha256` on create; automatically verifies legacy `md5` / `sha1` bags from 2005–2020).
@@ -30,12 +30,13 @@
 
 ## Honest Technical Positioning & Benchmarks
 - **Hashes vs. Signatures:** Symmetric hashes (`SHA-256`, `SHA-512`, `SHA3-512`, `BLAKE3`) are **quantum-resistant**, not "post-quantum" in the asymmetric sense — `SHA-256` retains ~128-bit preimage security against Grover's algorithm and is not considered broken. Including `SHA-512` and `SHA3-512` adds ~256-bit quantum preimage margin and algorithmic diversity (SHA-2 + Keccak). The actual **post-quantum cryptography** in `bagit-pq` is the **digital signature layer** (**NIST FIPS 205 `SLH-DSA`** & **NIST FIPS 204 `ML-DSA`**), replacing RSA/ECDSA signatures that Shor's algorithm would break.
-- **CPU vs. `--gpu` (measured on NVMe SSD + NVIDIA RTX 3070, Vulkan):**
-  - **1 × 512 MB single master (`--blake3` multi-core):** **`247 ms` (`2.01 GB/s`)** on CPU `rayon`
-  - **1 × 512 MB single master (4 simultaneous hashes: `sha512 + sha3-512 + sha256 + blake3` + Merkle):** **`2.58 s` (`198 MB/s`)** on CPU (parallel across cores per 2 MiB chunk; bound by sequential `SHA3-512`)
-  - **200 × 2 MB DPX sequence (`400 MB`, SHA-256):** **`426 ms` (`938 MB/s`)** on CPU vs. `2.02 s` total on GPU (200 files under-utilizes thousands of GPU cores)
-  - **2,000 × 64 KB archive (`125 MB`, SHA-256):** **`192 ms`** on CPU vs. `1.02 s` total on GPU (`119.8 ms` / `1.04 GB/s` GPU compute dispatch once Vulkan initializes)
-  - **Bottom line:** Use default **CPU `rayon`** for everyday museum ingest (especially large video masters). Treat `--gpu` as an **experimental research backend** aimed at very high file-count collections (`10,000+` small files).
+- **CPU vs. `--gpu` (measured in `v0.3.2` on NVMe SSD, i7-11700K + NVIDIA RTX 3070, Vulkan):**
+  - **1 × 512 MB single master (`--blake3` `mmap` + multi-core):** **`85.4 ms` (`5.85 GB/s`)** create / **`76.7 ms` (`6.5 GB/s`)** validate
+  - **1 × 512 MB single master (`--sha256` / `--sha512`):** **`436.7 ms` (`1.14 GB/s`)** / **`975.1 ms` (`525 MB/s`)**
+  - **1 × 512 MB single master (4 simultaneous hashes: `sha512 + sha3-512 + sha256 + blake3` + Merkle):** **`1.91 s` (`268 MB/s`)** (`keccak-asm` + zero-copy `mmap`; `SHA-512`, `SHA-256`, and `BLAKE3` finish completely behind `SHA3-512`)
+  - **200 × 2 MB DPX sequence (`400 MB`, SHA-256):** **`184.3 ms` (`2.12 GB/s`)** on CPU vs. `1.30–1.61 s` total on GPU (`511–518 ms` / `771 MB/s` GPU dispatch)
+  - **2,000 × 64 KB archive (`125 MB`, SHA-256 validate):** **`159.4 ms` (`784 MB/s`)** on CPU (`196 ms` for all 3 hashes + Merkle) vs. `851 ms` total on GPU (**`61.7–67.1 ms` / `1.86–2.03 GB/s`** GPU compute dispatch once Vulkan initializes)
+  - **Bottom line:** Use default **CPU (`mmap` + `rayon` + native asm)** for everyday museum ingest (especially large video masters). Treat `--gpu` as an **experimental research backend** aimed at very high file-count collections (`10,000+` small files).
 
 ## CLI Quickstart
 ```bash

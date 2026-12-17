@@ -3,7 +3,7 @@ mod gpu;
 use anyhow::{anyhow, bail, Context, Result};
 use bagit_pq_core::{
     build_merkle_manifest, format_bag_info_pairs, format_bagit_txt, format_fetch_txt,
-    format_manifest, hash_bytes, hash_reader, hash_reader_selected, keygen, parse_bag_info,
+    format_manifest, hash_bytes_selected, hash_file_selected, keygen, parse_bag_info,
     parse_bagit_txt, parse_fetch_txt, parse_manifest, sign_bytes, verify_bytes, FetchEntry,
     HashAlg, HashSelection, MerkleManifest, PayloadEntry, PqcAlg, PqcKeypairFile,
     PqcPublicKeyFile, PqcSignatureFile,
@@ -12,7 +12,7 @@ use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use walkdir::WalkDir;
@@ -255,15 +255,16 @@ fn to_posix_rel(base: &Path, path: &Path) -> Result<String> {
         .join("/"))
 }
 
-fn collect_files(root: &Path) -> Result<Vec<PathBuf>> {
+fn collect_files_with_sizes(root: &Path) -> Result<Vec<(PathBuf, u64)>> {
     let mut files = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry?;
         if entry.file_type().is_file() {
-            files.push(entry.into_path());
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            files.push((entry.into_path(), len));
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
 
@@ -438,12 +439,13 @@ fn write_bag_manifests_and_tags(
     fs::write(dir.join("bag-info.txt"), format_bag_info_pairs(&auto_tags))?;
     tag_files.insert("bag-info.txt".to_string());
 
-    // Compute tagmanifests covering all tag files
+    // Compute tagmanifests covering all tag files (only hashing the active algorithms)
+    let tag_sel = HashSelection::from_algs(algs, false);
     let tag_list: Vec<String> = tag_files.into_iter().collect();
     let tag_hashes: Vec<(String, bagit_pq_core::MultiDigest)> = tag_list
-        .iter()
+        .par_iter()
         .map(|tf| -> Result<(String, bagit_pq_core::MultiDigest)> {
-            let md = hash_reader(File::open(dir.join(tf))?)?;
+            let md = hash_file_selected(&dir.join(tf), tag_sel)?;
             Ok((tf.clone(), md))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -469,11 +471,15 @@ fn hash_payload_parallel(
     if !data_dir.is_dir() {
         bail!("missing data/ payload directory");
     }
-    let payload_paths = collect_files(&data_dir)?;
+    let mut payload_files = collect_files_with_sizes(&data_dir)?;
+    // Longest-Processing-Time-first (LPT) scheduling: dispatch largest files first to eliminate
+    // multi-core stragglers on mixed collections (final entries are sorted alphabetically below).
+    payload_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
     let sha256_only =
         sel.sha256 && !sel.md5 && !sel.sha1 && !sel.sha512 && !sel.sha3_512 && !sel.blake3;
 
-    let gpu_ctx = if use_gpu && sel.sha256 {
+    let mut gpu_ctx = if use_gpu && sel.sha256 {
         match gpu::GpuHasher::try_new() {
             Ok(g) => {
                 println!(
@@ -491,83 +497,129 @@ fn hash_payload_parallel(
         None
     };
 
-    if let Some(ref gpu_hasher) = gpu_ctx {
-        let mut small_paths = Vec::new();
-        let mut large_paths = Vec::new();
-        for p in &payload_paths {
-            let len = fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX);
+    if let Some(ref mut gpu_hasher) = gpu_ctx {
+        let mut small_paths: Vec<(PathBuf, u64)> = Vec::new();
+        let mut large_paths: Vec<PathBuf> = Vec::new();
+        for (p, len) in payload_files {
             if len <= gpu::MAX_GPU_FILE_BYTES {
-                small_paths.push(p.clone());
+                small_paths.push((p, len));
             } else {
-                large_paths.push(p.clone());
+                large_paths.push(p);
             }
         }
 
-        let mut entries: Vec<PayloadEntry> = Vec::with_capacity(payload_paths.len());
+        let mut entries: Vec<PayloadEntry> = Vec::with_capacity(small_paths.len() + large_paths.len());
 
         if !small_paths.is_empty() {
-            let loaded: Vec<(String, Vec<u8>)> = small_paths
-                .par_iter()
-                .map(|full| -> Result<(String, Vec<u8>)> {
-                    let bytes =
-                        fs::read(full).with_context(|| format!("reading {}", full.display()))?;
-                    let rel = to_posix_rel(bag_dir, full)?;
-                    Ok((rel, bytes))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            // Partition small files into bounded-RAM batches (<= max_batch_bytes) and overlap
+            // disk reads for batch N+1 with GPU compute for batch N.
+            let batch_cap = gpu_hasher.max_batch_bytes;
+            let mut batches: Vec<Vec<PathBuf>> = Vec::new();
+            let mut cur_batch: Vec<PathBuf> = Vec::new();
+            let mut cur_bytes: usize = 0;
+            for (p, len) in small_paths {
+                let padded = (((len as usize) + 9 + 63) / 64) * 64;
+                if !cur_batch.is_empty() && cur_bytes + padded > batch_cap {
+                    batches.push(std::mem::take(&mut cur_batch));
+                    cur_bytes = 0;
+                }
+                cur_batch.push(p);
+                cur_bytes += padded;
+            }
+            if !cur_batch.is_empty() {
+                batches.push(cur_batch);
+            }
 
-            let slices: Vec<&[u8]> = loaded.iter().map(|(_, b)| b.as_slice()).collect();
-            let gpu_t0 = Instant::now();
-            let gpu_sha256 = gpu_hasher.sha256_batch(&slices)?;
-            println!(
-                "  ⚡ GPU hashed {} file(s) ({:.2} MB) in {:.2?}",
-                loaded.len(),
-                loaded.iter().map(|(_, b)| b.len()).sum::<usize>() as f64 / (1024.0 * 1024.0),
-                gpu_t0.elapsed()
-            );
+            let sel_without_sha256 = HashSelection {
+                sha256: false,
+                ..sel
+            };
 
-            let batch_entries: Vec<PayloadEntry> = loaded
-                .into_par_iter()
-                .zip(gpu_sha256.into_par_iter())
-                .map(|((rel, bytes), sha256_gpu)| {
-                    if sha256_only {
-                        PayloadEntry {
-                            path: rel,
-                            bytes: bytes.len() as u64,
-                            md5: String::new(),
-                            sha1: String::new(),
-                            sha512: String::new(),
-                            sha3_512: String::new(),
-                            sha256: sha256_gpu,
-                            blake3: String::new(),
-                            cidv1: String::new(),
-                        }
-                    } else {
-                        let md = hash_bytes(&bytes);
-                        PayloadEntry {
-                            path: rel,
-                            bytes: md.bytes,
-                            md5: md.md5,
-                            sha1: md.sha1,
-                            sha512: md.sha512,
-                            sha3_512: md.sha3_512,
-                            sha256: sha256_gpu,
-                            blake3: md.blake3,
-                            cidv1: md.cidv1,
+            let mut total_gpu_files = 0usize;
+            let mut total_gpu_bytes = 0usize;
+            let mut total_gpu_time = std::time::Duration::ZERO;
+
+            // Bounded channel of depth 1: at most 1 pre-loaded batch in flight while GPU runs
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<(String, Vec<u8>)>>>(1);
+            std::thread::scope(|scope| -> Result<()> {
+                scope.spawn(move || {
+                    for batch in batches {
+                        let loaded: Result<Vec<(String, Vec<u8>)>> = batch
+                            .par_iter()
+                            .map(|full| -> Result<(String, Vec<u8>)> {
+                                let bytes = fs::read(full)
+                                    .with_context(|| format!("reading {}", full.display()))?;
+                                let rel = to_posix_rel(bag_dir, full)?;
+                                Ok((rel, bytes))
+                            })
+                            .collect();
+                        if tx.send(loaded).is_err() {
+                            break;
                         }
                     }
-                })
-                .collect();
-            entries.extend(batch_entries);
+                });
+
+                for loaded_res in rx {
+                    let loaded = loaded_res?;
+                    let batch_bytes: usize = loaded.iter().map(|(_, b)| b.len()).sum();
+                    let slices: Vec<&[u8]> = loaded.iter().map(|(_, b)| b.as_slice()).collect();
+                    let gpu_t0 = Instant::now();
+                    let gpu_sha256 = gpu_hasher.sha256_batch(&slices)?;
+                    total_gpu_time += gpu_t0.elapsed();
+                    total_gpu_files += loaded.len();
+                    total_gpu_bytes += batch_bytes;
+
+                    let batch_entries: Vec<PayloadEntry> = loaded
+                        .into_par_iter()
+                        .zip(gpu_sha256.into_par_iter())
+                        .map(|((rel, bytes), sha256_gpu)| {
+                            if sha256_only {
+                                PayloadEntry {
+                                    path: rel,
+                                    bytes: bytes.len() as u64,
+                                    md5: String::new(),
+                                    sha1: String::new(),
+                                    sha512: String::new(),
+                                    sha3_512: String::new(),
+                                    sha256: sha256_gpu,
+                                    blake3: String::new(),
+                                    cidv1: String::new(),
+                                }
+                            } else {
+                                let md = hash_bytes_selected(&bytes, sel_without_sha256);
+                                PayloadEntry {
+                                    path: rel,
+                                    bytes: md.bytes,
+                                    md5: md.md5,
+                                    sha1: md.sha1,
+                                    sha512: md.sha512,
+                                    sha3_512: md.sha3_512,
+                                    sha256: sha256_gpu,
+                                    blake3: md.blake3,
+                                    cidv1: md.cidv1,
+                                }
+                            }
+                        })
+                        .collect();
+                    entries.extend(batch_entries);
+                }
+                Ok(())
+            })?;
+
+            println!(
+                "  ⚡ GPU hashed {} file(s) ({:.2} MB) in {:.2?}",
+                total_gpu_files,
+                (total_gpu_bytes as f64) / (1024.0 * 1024.0),
+                total_gpu_time
+            );
         }
 
         if !large_paths.is_empty() {
             let large_entries: Vec<PayloadEntry> = large_paths
                 .par_iter()
                 .map(|full| -> Result<PayloadEntry> {
-                    let f =
-                        File::open(full).with_context(|| format!("opening {}", full.display()))?;
-                    let md = hash_reader_selected(f, sel)?;
+                    let md = hash_file_selected(full, sel)
+                        .with_context(|| format!("hashing {}", full.display()))?;
                     let rel = to_posix_rel(bag_dir, full)?;
                     Ok(PayloadEntry {
                         path: rel,
@@ -589,11 +641,11 @@ fn hash_payload_parallel(
         return Ok(entries);
     }
 
-    let mut entries: Vec<PayloadEntry> = payload_paths
+    let mut entries: Vec<PayloadEntry> = payload_files
         .par_iter()
-        .map(|full| -> Result<PayloadEntry> {
-            let f = File::open(full).with_context(|| format!("opening {}", full.display()))?;
-            let md = hash_reader_selected(f, sel)?;
+        .map(|(full, _)| -> Result<PayloadEntry> {
+            let md = hash_file_selected(full, sel)
+                .with_context(|| format!("hashing {}", full.display()))?;
             let rel = to_posix_rel(bag_dir, full)?;
             Ok(PayloadEntry {
                 path: rel,
@@ -769,7 +821,7 @@ fn cmd_validate(
         bail!("missing data/ payload directory");
     }
 
-    let disk_files = collect_files(&data_dir)?;
+    let disk_files = collect_files_with_sizes(&data_dir)?;
     let mut errors: Vec<String> = Vec::new();
 
     // Parse bag-info.txt (RFC 8493 folded + repeated tags)
@@ -811,10 +863,7 @@ fn cmd_validate(
 
     // Fast mode (RFC 8493 Payload-Oxum only — no hashing!)
     if fast {
-        let total_bytes: u64 = disk_files
-            .iter()
-            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
+        let total_bytes: u64 = disk_files.iter().map(|(_, len)| *len).sum();
         let actual_oxum = format!("{}.{}", total_bytes, disk_files.len());
         match info_oxum {
             None => errors.push("MISSING Payload-Oxum in bag-info.txt (required for --fast)".into()),
@@ -842,12 +891,9 @@ fn cmd_validate(
     if completeness_only {
         let disk_set: BTreeSet<String> = disk_files
             .iter()
-            .map(|p| to_posix_rel(dir, p))
+            .map(|(p, _)| to_posix_rel(dir, p))
             .collect::<Result<BTreeSet<_>>>()?;
-        let total_bytes: u64 = disk_files
-            .iter()
-            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
+        let total_bytes: u64 = disk_files.iter().map(|(_, len)| *len).sum();
         if let Some(ref exp) = info_oxum {
             let actual = format!("{}.{}", total_bytes, disk_files.len());
             if exp != &actual {
@@ -945,19 +991,47 @@ fn cmd_validate(
         }
     }
 
-    // 3. Verify every tagmanifest
+    // 3. Verify every tagmanifest (deduplicated single-pass selective hashing)
     let tag_manifests = find_manifests(dir, "tagmanifest-")?;
-    for (alg, tmpath) in &tag_manifests {
-        let map = parse_manifest(&fs::read_to_string(tmpath)?)?;
-        for (rel, expected) in &map {
-            let full = dir.join(rel);
-            if !full.is_file() {
-                errors.push(format!("MISSING TAG ({}) {}", alg.as_bagit_name(), rel));
-                continue;
+    if !tag_manifests.is_empty() {
+        let tag_algs: Vec<HashAlg> = tag_manifests.iter().map(|(a, _)| *a).collect();
+        let tag_sel = HashSelection::from_algs(&tag_algs, false);
+        let parsed_tms: Vec<(HashAlg, BTreeMap<String, String>)> = tag_manifests
+            .iter()
+            .map(|(alg, tmpath)| -> Result<(HashAlg, BTreeMap<String, String>)> {
+                Ok((*alg, parse_manifest(&fs::read_to_string(tmpath)?)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut unique_tags: BTreeSet<String> = BTreeSet::new();
+        for (_, map) in &parsed_tms {
+            for rel in map.keys() {
+                unique_tags.insert(rel.clone());
             }
-            let md = hash_reader(File::open(&full)?)?;
-            if md.get(*alg) != expected {
-                errors.push(format!("TAMPERED TAG ({}) {}", alg.as_bagit_name(), rel));
+        }
+        let existing_tags: Vec<String> = unique_tags
+            .into_iter()
+            .filter(|rel| dir.join(rel).is_file())
+            .collect();
+        let tag_digests: BTreeMap<String, bagit_pq_core::MultiDigest> = existing_tags
+            .par_iter()
+            .map(|rel| -> Result<(String, bagit_pq_core::MultiDigest)> {
+                let md = hash_file_selected(&dir.join(rel), tag_sel)?;
+                Ok((rel.clone(), md))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .collect();
+
+        for (alg, map) in &parsed_tms {
+            for (rel, expected) in map {
+                match tag_digests.get(rel) {
+                    None => errors.push(format!("MISSING TAG ({}) {}", alg.as_bagit_name(), rel)),
+                    Some(md) if md.get(*alg) != expected => {
+                        errors.push(format!("TAMPERED TAG ({}) {}", alg.as_bagit_name(), rel))
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1087,9 +1161,8 @@ fn cmd_fetch(dir: &Path, generate_base: Option<&str>, validate: bool) -> Result<
         }
         let base = base_url.trim_end_matches('/');
         let mut entries = Vec::new();
-        for full in collect_files(&data_dir)? {
+        for (full, len) in collect_files_with_sizes(&data_dir)? {
             let rel = to_posix_rel(dir, &full)?;
-            let len = fs::metadata(&full)?.len();
             entries.push(FetchEntry {
                 url: format!("{base}/{rel}"),
                 length: Some(len),
@@ -1189,28 +1262,39 @@ fn cmd_diff(dir: &Path) -> Result<()> {
         .last()
         .ok_or_else(|| anyhow!("no manifest-*.txt found in {}", dir.display()))?;
     let expected = parse_manifest(&fs::read_to_string(mpath)?)?;
-    let disk_files = collect_files(&dir.join("data"))?;
+    let mut disk_files = collect_files_with_sizes(&dir.join("data"))?;
+    disk_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut seen = BTreeSet::new();
-    let mut modified = Vec::new();
+    let mut to_hash: Vec<(PathBuf, String, String)> = Vec::new();
     let mut untracked = Vec::new();
 
-    for full in disk_files {
+    for (full, _) in disk_files {
         let rel = to_posix_rel(dir, &full)?;
         seen.insert(rel.clone());
         match expected.get(&rel) {
             None => untracked.push(rel),
-            Some(exp) => {
-                let md = hash_reader_selected(
-                    File::open(&full)?,
-                    HashSelection::from_algs(&[*alg], false),
-                )?;
-                if md.get(*alg) != exp {
-                    modified.push(rel);
-                }
-            }
+            Some(exp) => to_hash.push((full, rel, exp.clone())),
         }
     }
+    untracked.sort();
+
+    let diff_sel = HashSelection::from_algs(&[*alg], false);
+    let mut modified: Vec<String> = to_hash
+        .par_iter()
+        .map(|(full, rel, exp)| -> Result<Option<String>> {
+            let md = hash_file_selected(full, diff_sel)?;
+            Ok(if md.get(*alg) != exp {
+                Some(rel.clone())
+            } else {
+                None
+            })
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    modified.sort();
     let missing: Vec<&String> = expected.keys().filter(|k| !seen.contains(*k)).collect();
 
     if modified.is_empty() && missing.is_empty() && untracked.is_empty() {

@@ -8,9 +8,13 @@ use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
+#[cfg(all(feature = "asm", not(target_arch = "wasm32")))]
+use keccak_asm::Sha3_512;
+#[cfg(not(all(feature = "asm", not(target_arch = "wasm32"))))]
 use sha3::Sha3_512;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::Path;
 use thiserror::Error;
 
 pub const BAGIT_VERSION: &str = "1.0";
@@ -324,24 +328,308 @@ pub fn hash_reader<R: Read>(reader: R) -> Result<MultiDigest, BagPqError> {
     hash_reader_selected(reader, HashSelection::all())
 }
 
-/// Single-pass multi-hash over an in-memory slice (used in WASM & tests).
-pub fn hash_bytes(data: &[u8]) -> MultiDigest {
-    let dmd5 = Md5::digest(data);
-    let dsha1 = Sha1::digest(data);
-    let d256 = Sha256::digest(data);
-    let d512 = Sha512::digest(data);
-    let d3: [u8; 64] = Sha3_512::digest(data).into();
-    let db3 = blake3::hash(data);
+/// Selective multi-hash over an in-memory slice (zero chunk barriers; runs active algorithms
+/// concurrently across cores when `parallel` is enabled and slice >= 256 KiB).
+pub fn hash_bytes_selected(data: &[u8], sel: HashSelection) -> MultiDigest {
+    let mut md5_out = String::new();
+    let mut sha1_out = String::new();
+    let mut sha256_out = String::new();
+    let mut sha512_out = String::new();
+    let mut sha3_out = String::new();
+    let mut cidv1_out = String::new();
+    let mut blake3_out = String::new();
+
+    #[cfg(feature = "parallel")]
+    let use_par = sel.active_count() > 1 && data.len() >= 256 * 1024;
+    #[cfg(not(feature = "parallel"))]
+    let use_par = false;
+
+    if use_par {
+        #[cfg(feature = "parallel")]
+        rayon::scope(|s| {
+            if sel.md5 {
+                let out = &mut md5_out;
+                s.spawn(move |_| *out = hex::encode(Md5::digest(data)));
+            }
+            if sel.sha1 {
+                let out = &mut sha1_out;
+                s.spawn(move |_| *out = hex::encode(Sha1::digest(data)));
+            }
+            if sel.sha256 {
+                let out = &mut sha256_out;
+                s.spawn(move |_| *out = hex::encode(Sha256::digest(data)));
+            }
+            if sel.sha512 {
+                let out = &mut sha512_out;
+                s.spawn(move |_| *out = hex::encode(Sha512::digest(data)));
+            }
+            if sel.sha3_512 {
+                let s3 = &mut sha3_out;
+                let cid = &mut cidv1_out;
+                s.spawn(move |_| {
+                    let d3: [u8; 64] = Sha3_512::digest(data).into();
+                    *s3 = hex::encode(d3);
+                    *cid = cidv1_from_sha3_512(&d3);
+                });
+            }
+            if sel.blake3 {
+                let out = &mut blake3_out;
+                s.spawn(move |_| {
+                    let mut h = blake3::Hasher::new();
+                    h.update_rayon(data);
+                    *out = h.finalize().to_hex().to_string();
+                });
+            }
+        });
+    } else {
+        if sel.md5 {
+            md5_out = hex::encode(Md5::digest(data));
+        }
+        if sel.sha1 {
+            sha1_out = hex::encode(Sha1::digest(data));
+        }
+        if sel.sha256 {
+            sha256_out = hex::encode(Sha256::digest(data));
+        }
+        if sel.sha512 {
+            sha512_out = hex::encode(Sha512::digest(data));
+        }
+        if sel.sha3_512 {
+            let d3: [u8; 64] = Sha3_512::digest(data).into();
+            sha3_out = hex::encode(d3);
+            cidv1_out = cidv1_from_sha3_512(&d3);
+        }
+        if sel.blake3 {
+            #[cfg(feature = "parallel")]
+            {
+                if data.len() >= 256 * 1024 {
+                    let mut h = blake3::Hasher::new();
+                    h.update_rayon(data);
+                    blake3_out = h.finalize().to_hex().to_string();
+                } else {
+                    blake3_out = blake3::hash(data).to_hex().to_string();
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                blake3_out = blake3::hash(data).to_hex().to_string();
+            }
+        }
+    }
+
     MultiDigest {
         bytes: data.len() as u64,
-        md5: hex::encode(dmd5),
-        sha1: hex::encode(dsha1),
-        sha256: hex::encode(d256),
-        sha512: hex::encode(d512),
-        sha3_512: hex::encode(d3),
-        blake3: db3.to_hex().to_string(),
-        cidv1: cidv1_from_sha3_512(&d3),
+        md5: md5_out,
+        sha1: sha1_out,
+        sha256: sha256_out,
+        sha512: sha512_out,
+        sha3_512: sha3_out,
+        blake3: blake3_out,
+        cidv1: cidv1_out,
     }
+}
+
+/// High-throughput file hasher:
+/// - Small files (<= 256 KiB): direct single read (no 2 MiB buffer allocation overhead).
+/// - BLAKE3-only large files: `blake3::Hasher::update_mmap_rayon` (zero-copy multi-core SIMD).
+/// - Large files (>= 2 MiB) when `mmap` is enabled: zero-copy `memmap2` + barrier-free parallel
+///   multi-algorithm hashing (falls back cleanly to double-buffered streaming if `mmap` fails).
+pub fn hash_file_selected(path: &Path, sel: HashSelection) -> Result<MultiDigest, BagPqError> {
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
+
+    if len == 0 {
+        return Ok(hash_bytes_selected(&[], sel));
+    }
+
+    // Small file fast path: single read into exact-sized buffer
+    if len <= 256 * 1024 {
+        let bytes = std::fs::read(path)?;
+        return Ok(hash_bytes_selected(&bytes, sel));
+    }
+
+    // BLAKE3-only zero-copy mmap + rayon fast path
+    #[cfg(all(feature = "mmap", feature = "parallel"))]
+    if sel.blake3 && sel.active_count() == 1 {
+        let mut h = blake3::Hasher::new();
+        if h.update_mmap_rayon(path).is_ok() {
+            return Ok(MultiDigest {
+                bytes: len,
+                md5: String::new(),
+                sha1: String::new(),
+                sha256: String::new(),
+                sha512: String::new(),
+                sha3_512: String::new(),
+                blake3: h.finalize().to_hex().to_string(),
+                cidv1: String::new(),
+            });
+        }
+    }
+
+    // Large file zero-copy mmap path: avoids read() syscalls, user-space copies, and 2 MiB barriers
+    #[cfg(feature = "mmap")]
+    if len >= 2 * 1024 * 1024 {
+        if let Ok(file) = std::fs::File::open(path) {
+            // SAFETY: Mapping is read-only for archival payload hashing. If the file cannot be
+            // mapped (special file, pipe, network mount), we fall back cleanly to streaming I/O.
+            if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) } {
+                #[cfg(unix)]
+                let _ = mmap.advise(memmap2::Advice::Sequential);
+                return Ok(hash_bytes_selected(&mmap, sel));
+            }
+        }
+    }
+
+    // Fallback: double-buffered streaming I/O (overlaps disk reads with CPU hashing)
+    let file = std::fs::File::open(path)?;
+    hash_reader_double_buffered(file, sel)
+}
+
+/// Double-buffered streaming multi-hasher: overlaps `Read` I/O on a background reader thread
+/// with CPU multi-algorithm hashing on the current thread.
+#[cfg(feature = "parallel")]
+fn hash_reader_double_buffered<R: Read + Send>(
+    mut reader: R,
+    sel: HashSelection,
+) -> Result<MultiDigest, BagPqError> {
+    let chunk_size = if sel.active_count() > 1 {
+        2 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
+
+    let mut hmd5 = sel.md5.then(Md5::new);
+    let mut hsha1 = sel.sha1.then(Sha1::new);
+    let mut h256 = sel.sha256.then(Sha256::new);
+    let mut h512 = sel.sha512.then(Sha512::new);
+    let mut h3 = sel.sha3_512.then(Sha3_512::new);
+    let mut hb3 = sel.blake3.then(blake3::Hasher::new);
+    let mut total = 0u64;
+
+    // Two recycled buffers passed between reader and hasher threads (zero per-chunk allocations)
+    let (data_tx, data_rx) = std::sync::mpsc::sync_channel::<Result<(Vec<u8>, usize), std::io::Error>>(2);
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let _ = free_tx.send(vec![0u8; chunk_size]);
+    let _ = free_tx.send(vec![0u8; chunk_size]);
+
+    let io_res: Result<(), BagPqError> = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(mut buf) = free_rx.recv() {
+                let mut filled = 0usize;
+                let mut err: Option<std::io::Error> = None;
+                while filled < buf.len() {
+                    match reader.read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    let _ = data_tx.send(Err(e));
+                    break;
+                }
+                if filled == 0 {
+                    break;
+                }
+                if data_tx.send(Ok((buf, filled))).is_err() {
+                    break;
+                }
+            }
+        });
+
+        for msg in data_rx {
+            let (buf, filled) = msg?;
+            let slice = &buf[..filled];
+            total += filled as u64;
+            let use_par = sel.active_count() > 1 && filled >= 256 * 1024;
+            if use_par {
+                rayon::scope(|s| {
+                    if let Some(ref mut h) = hmd5 {
+                        s.spawn(move |_| h.update(slice));
+                    }
+                    if let Some(ref mut h) = hsha1 {
+                        s.spawn(move |_| h.update(slice));
+                    }
+                    if let Some(ref mut h) = h256 {
+                        s.spawn(move |_| h.update(slice));
+                    }
+                    if let Some(ref mut h) = h512 {
+                        s.spawn(move |_| h.update(slice));
+                    }
+                    if let Some(ref mut h) = h3 {
+                        s.spawn(move |_| h.update(slice));
+                    }
+                    if let Some(ref mut h) = hb3 {
+                        s.spawn(move |_| {
+                            h.update_rayon(slice);
+                        });
+                    }
+                });
+            } else {
+                if let Some(ref mut h) = hmd5 {
+                    h.update(slice);
+                }
+                if let Some(ref mut h) = hsha1 {
+                    h.update(slice);
+                }
+                if let Some(ref mut h) = h256 {
+                    h.update(slice);
+                }
+                if let Some(ref mut h) = h512 {
+                    h.update(slice);
+                }
+                if let Some(ref mut h) = h3 {
+                    h.update(slice);
+                }
+                if let Some(ref mut h) = hb3 {
+                    if filled >= 256 * 1024 {
+                        h.update_rayon(slice);
+                    } else {
+                        h.update(slice);
+                    }
+                }
+            }
+            let _ = free_tx.send(buf);
+        }
+        Ok(())
+    });
+    io_res?;
+
+    let (sha3_hex, cidv1) = if let Some(h) = h3 {
+        let d3: [u8; 64] = h.finalize().into();
+        (hex::encode(d3), cidv1_from_sha3_512(&d3))
+    } else {
+        (String::new(), String::new())
+    };
+
+    Ok(MultiDigest {
+        bytes: total,
+        md5: hmd5.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha1: hsha1.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha256: h256.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha512: h512.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha3_512: sha3_hex,
+        blake3: hb3
+            .map(|h| h.finalize().to_hex().to_string())
+            .unwrap_or_default(),
+        cidv1,
+    })
+}
+
+#[cfg(not(feature = "parallel"))]
+fn hash_reader_double_buffered<R: Read>(
+    reader: R,
+    sel: HashSelection,
+) -> Result<MultiDigest, BagPqError> {
+    hash_reader_selected(reader, sel)
+}
+
+/// Single-pass multi-hash over an in-memory slice (used in WASM & tests).
+pub fn hash_bytes(data: &[u8]) -> MultiDigest {
+    hash_bytes_selected(data, HashSelection::all())
 }
 
 /// RFC 8493 Section 2.1.3 percent-encoding for manifest & fetch paths (% -> %25, LF -> %0A, CR -> %0D).
@@ -946,5 +1234,51 @@ mod tests {
         let sig = sign_bytes(&kp, "pqc-merkle.json", msg).unwrap();
         assert!(verify_bytes(&sig, msg, Some(&pubf.public_key_b64)).unwrap());
         assert!(!verify_bytes(&sig, b"tampered!", Some(&pubf.public_key_b64)).unwrap());
+    }
+
+    #[test]
+    fn test_nist_vectors_and_mmap_parity() {
+        // NIST FIPS 202 / 180-4 test vectors for "abc"
+        let d = hash_bytes(b"abc");
+        assert_eq!(d.md5, "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(d.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            d.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            d.sha512,
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        assert_eq!(
+            d.sha3_512,
+            "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+        );
+
+        // Verify hash_file_selected (mmap path >= 2 MiB) matches hash_reader_selected bit-for-bit
+        let tmp = std::env::temp_dir().join("bagit_pq_mmap_parity_test.bin");
+        let payload: Vec<u8> = (0usize..(3 * 1024 * 1024)).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        std::fs::write(&tmp, &payload).unwrap();
+        let via_file = hash_file_selected(&tmp, HashSelection::all()).unwrap();
+        let via_reader = hash_reader_selected(std::fs::File::open(&tmp).unwrap(), HashSelection::all()).unwrap();
+        let via_b3_only = hash_file_selected(
+            &tmp,
+            HashSelection {
+                blake3: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(via_file.bytes, via_reader.bytes);
+        assert_eq!(via_file.md5, via_reader.md5);
+        assert_eq!(via_file.sha1, via_reader.sha1);
+        assert_eq!(via_file.sha256, via_reader.sha256);
+        assert_eq!(via_file.sha512, via_reader.sha512);
+        assert_eq!(via_file.sha3_512, via_reader.sha3_512);
+        assert_eq!(via_file.blake3, via_reader.blake3);
+        assert_eq!(via_file.cidv1, via_reader.cidv1);
+        assert_eq!(via_b3_only.blake3, via_reader.blake3);
     }
 }
