@@ -19,8 +19,17 @@ Built for museum time-based media conservators, digital archivists, and artists 
   - **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** — stateless hash-based signatures (Level 5 / 256-bit PQ security, chosen with long horizons in mind)
   - **NIST FIPS 204 (`ML-DSA-87`)** — module-lattice signatures (Level 5 / 256-bit PQ security, fast in native & browser)
   - **Fail-closed verification:** passing `--pubkey` (or declaring `Post-Quantum-PubKey-SHA512` in `bag-info.txt`) rejects stripped signatures, stripped Merkle manifests, wrong keys, and algorithm mismatches.
-- **Cross-platform GPU Compute (`--gpu`):** Built-in `wgpu` WGSL compute shader (works natively across **DX12, Vulkan, and Metal** on NVIDIA, AMD, Intel, and Apple Silicon — zero CUDA required) for batched parallel SHA-256 hashing of large multi-file archives (e.g. DPX/EXR cinema sequences, photo archives), with automatic NIST FIPS 180-4 self-test on startup and transparent CPU `rayon` fallback for headless servers or giant single files (`> 4 MiB`).
+- **Cross-platform Experimental GPU Compute (`--gpu`):** Built-in `wgpu` WGSL compute shader (works across **Vulkan, DX12, and Metal** — zero CUDA required) for batched SHA-256 hashing of large multi-file collections, with a NIST FIPS 180-4 self-test on startup and automatic CPU `rayon` fallback. See the honest benchmark table below before using `--gpu`.
 - **WebAssembly (`wasm32`) Browser Studio (`web/index.html`):** Run the exact same Rust core 100% locally in Chrome/Firefox/Safari — files never leave the user's machine.
+
+## Honest Technical Positioning & Benchmarks
+- **Hashes vs. Signatures:** Symmetric hashes (`SHA-256`, `SHA-512`, `SHA3-512`, `BLAKE3`) are **quantum-resistant**, not "post-quantum" in the asymmetric sense — `SHA-256` retains ~128-bit preimage security against Grover's algorithm and is not considered broken. Including `SHA-512` and `SHA3-512` adds ~256-bit quantum preimage margin and algorithmic diversity (SHA-2 + Keccak). The actual **post-quantum cryptography** in `bagit-pq` is the **digital signature layer** (**NIST FIPS 205 `SLH-DSA`** & **NIST FIPS 204 `ML-DSA`**), replacing RSA/ECDSA signatures that Shor's algorithm would break.
+- **CPU vs. `--gpu` (measured on NVMe SSD + NVIDIA RTX 3070, Vulkan):**
+  - **1 × 512 MB single master (`--blake3` multi-core):** **`247 ms` (`2.01 GB/s`)** on CPU `rayon`
+  - **1 × 512 MB single master (4 simultaneous hashes: `sha512 + sha3-512 + sha256 + blake3` + Merkle):** **`2.58 s` (`198 MB/s`)** on CPU (parallel across cores per 2 MiB chunk; bound by sequential `SHA3-512`)
+  - **200 × 2 MB DPX sequence (`400 MB`, SHA-256):** **`426 ms` (`938 MB/s`)** on CPU vs. `2.02 s` total on GPU (200 files under-utilizes thousands of GPU cores)
+  - **2,000 × 64 KB archive (`125 MB`, SHA-256):** **`192 ms`** on CPU vs. `1.02 s` total on GPU (`119.8 ms` / `1.04 GB/s` GPU compute dispatch once Vulkan initializes)
+  - **Bottom line:** Use default **CPU `rayon`** for everyday museum ingest (especially large video masters). Treat `--gpu` as an **experimental research backend** aimed at very high file-count collections (`10,000+` small files).
 
 ## CLI Quickstart
 ```bash

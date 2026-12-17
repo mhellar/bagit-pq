@@ -144,49 +144,184 @@ pub fn cidv1_from_sha3_512(digest: &[u8; 64]) -> String {
     format!("b{}", BASE32_NOPAD.encode(&raw).to_ascii_lowercase())
 }
 
-/// Single-pass streaming multi-hasher over any `Read` source (ideal for multi-GB video masters).
-pub fn hash_reader<R: Read>(mut reader: R) -> Result<MultiDigest, BagPqError> {
-    let mut hmd5 = Md5::new();
-    let mut hsha1 = Sha1::new();
-    let mut h256 = Sha256::new();
-    let mut h512 = Sha512::new();
-    let mut h3 = Sha3_512::new();
-    let mut hb3 = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
+/// Bitmask of which hash algorithms to compute during streaming reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HashSelection {
+    pub md5: bool,
+    pub sha1: bool,
+    pub sha256: bool,
+    pub sha512: bool,
+    pub sha3_512: bool,
+    pub blake3: bool,
+}
+
+impl HashSelection {
+    pub fn all() -> Self {
+        Self {
+            md5: true,
+            sha1: true,
+            sha256: true,
+            sha512: true,
+            sha3_512: true,
+            blake3: true,
+        }
+    }
+
+    pub fn from_algs(algs: &[HashAlg], include_sha3_merkle: bool) -> Self {
+        let mut s = Self::default();
+        for a in algs {
+            match a {
+                HashAlg::Md5 => s.md5 = true,
+                HashAlg::Sha1 => s.sha1 = true,
+                HashAlg::Sha256 => s.sha256 = true,
+                HashAlg::Sha512 => s.sha512 = true,
+                HashAlg::Sha3_512 => s.sha3_512 = true,
+                HashAlg::Blake3 => s.blake3 = true,
+            }
+        }
+        if include_sha3_merkle {
+            s.sha3_512 = true;
+        }
+        s
+    }
+
+    pub fn active_count(&self) -> usize {
+        [
+            self.md5,
+            self.sha1,
+            self.sha256,
+            self.sha512,
+            self.sha3_512,
+            self.blake3,
+        ]
+        .into_iter()
+        .filter(|b| *b)
+        .count()
+    }
+}
+
+/// Single-pass streaming multi-hasher computing ONLY the requested algorithms.
+/// When built with the `parallel` feature and multiple algorithms are active,
+/// updates each active algorithm concurrently across CPU cores per 2 MiB chunk!
+pub fn hash_reader_selected<R: Read>(
+    mut reader: R,
+    sel: HashSelection,
+) -> Result<MultiDigest, BagPqError> {
+    let mut hmd5 = sel.md5.then(Md5::new);
+    let mut hsha1 = sel.sha1.then(Sha1::new);
+    let mut h256 = sel.sha256.then(Sha256::new);
+    let mut h512 = sel.sha512.then(Sha512::new);
+    let mut h3 = sel.sha3_512.then(Sha3_512::new);
+    let mut hb3 = sel.blake3.then(blake3::Hasher::new);
+
+    let chunk_size = if sel.active_count() > 1 {
+        2 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
+    let mut buf = vec![0u8; chunk_size];
     let mut total = 0u64;
 
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
+        // Fill buffer up to chunk_size so parallel threads amortize sync overhead on big files
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = reader.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
             break;
         }
-        let slice = &buf[..n];
-        hmd5.update(slice);
-        hsha1.update(slice);
-        h256.update(slice);
-        h512.update(slice);
-        h3.update(slice);
-        hb3.update(slice);
-        total += n as u64;
+        let slice = &buf[..filled];
+        total += filled as u64;
+
+        #[cfg(feature = "parallel")]
+        let use_par = sel.active_count() > 1 && filled >= 256 * 1024;
+        #[cfg(not(feature = "parallel"))]
+        let use_par = false;
+
+        if use_par {
+            #[cfg(feature = "parallel")]
+            rayon::scope(|s| {
+                if let Some(ref mut h) = hmd5 {
+                    s.spawn(move |_| h.update(slice));
+                }
+                if let Some(ref mut h) = hsha1 {
+                    s.spawn(move |_| h.update(slice));
+                }
+                if let Some(ref mut h) = h256 {
+                    s.spawn(move |_| h.update(slice));
+                }
+                if let Some(ref mut h) = h512 {
+                    s.spawn(move |_| h.update(slice));
+                }
+                if let Some(ref mut h) = h3 {
+                    s.spawn(move |_| h.update(slice));
+                }
+                if let Some(ref mut h) = hb3 {
+                    s.spawn(move |_| {
+                        h.update_rayon(slice);
+                    });
+                }
+            });
+        } else {
+            if let Some(ref mut h) = hmd5 {
+                h.update(slice);
+            }
+            if let Some(ref mut h) = hsha1 {
+                h.update(slice);
+            }
+            if let Some(ref mut h) = h256 {
+                h.update(slice);
+            }
+            if let Some(ref mut h) = h512 {
+                h.update(slice);
+            }
+            if let Some(ref mut h) = h3 {
+                h.update(slice);
+            }
+            if let Some(ref mut h) = hb3 {
+                #[cfg(feature = "parallel")]
+                {
+                    if filled >= 256 * 1024 {
+                        h.update_rayon(slice);
+                    } else {
+                        h.update(slice);
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
+                h.update(slice);
+            }
+        }
     }
 
-    let dmd5 = hmd5.finalize();
-    let dsha1 = hsha1.finalize();
-    let d256 = h256.finalize();
-    let d512 = h512.finalize();
-    let d3: [u8; 64] = h3.finalize().into();
-    let db3 = hb3.finalize();
+    let (sha3_hex, cidv1) = if let Some(h) = h3 {
+        let d3: [u8; 64] = h.finalize().into();
+        (hex::encode(d3), cidv1_from_sha3_512(&d3))
+    } else {
+        (String::new(), String::new())
+    };
 
     Ok(MultiDigest {
         bytes: total,
-        md5: hex::encode(dmd5),
-        sha1: hex::encode(dsha1),
-        sha256: hex::encode(d256),
-        sha512: hex::encode(d512),
-        sha3_512: hex::encode(d3),
-        blake3: db3.to_hex().to_string(),
-        cidv1: cidv1_from_sha3_512(&d3),
+        md5: hmd5.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha1: hsha1.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha256: h256.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha512: h512.map(|h| hex::encode(h.finalize())).unwrap_or_default(),
+        sha3_512: sha3_hex,
+        blake3: hb3
+            .map(|h| h.finalize().to_hex().to_string())
+            .unwrap_or_default(),
+        cidv1,
     })
+}
+
+/// Single-pass streaming multi-hasher over any `Read` source (computes all 6 algorithms).
+pub fn hash_reader<R: Read>(reader: R) -> Result<MultiDigest, BagPqError> {
+    hash_reader_selected(reader, HashSelection::all())
 }
 
 /// Single-pass multi-hash over an in-memory slice (used in WASM & tests).

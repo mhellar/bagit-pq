@@ -3,9 +3,10 @@ mod gpu;
 use anyhow::{anyhow, bail, Context, Result};
 use bagit_pq_core::{
     build_merkle_manifest, format_bag_info_pairs, format_bagit_txt, format_fetch_txt,
-    format_manifest, hash_bytes, hash_reader, keygen, parse_bag_info, parse_bagit_txt,
-    parse_fetch_txt, parse_manifest, sign_bytes, verify_bytes, FetchEntry, HashAlg,
-    MerkleManifest, PayloadEntry, PqcAlg, PqcKeypairFile, PqcPublicKeyFile, PqcSignatureFile,
+    format_manifest, hash_bytes, hash_reader, hash_reader_selected, keygen, parse_bag_info,
+    parse_bagit_txt, parse_fetch_txt, parse_manifest, sign_bytes, verify_bytes, FetchEntry,
+    HashAlg, HashSelection, MerkleManifest, PayloadEntry, PqcAlg, PqcKeypairFile,
+    PqcPublicKeyFile, PqcSignatureFile,
 };
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
@@ -462,15 +463,17 @@ fn write_bag_manifests_and_tags(
 fn hash_payload_parallel(
     bag_dir: &Path,
     use_gpu: bool,
-    sha256_only: bool,
+    sel: HashSelection,
 ) -> Result<Vec<PayloadEntry>> {
     let data_dir = bag_dir.join("data");
     if !data_dir.is_dir() {
         bail!("missing data/ payload directory");
     }
     let payload_paths = collect_files(&data_dir)?;
+    let sha256_only =
+        sel.sha256 && !sel.md5 && !sel.sha1 && !sel.sha512 && !sel.sha3_512 && !sel.blake3;
 
-    let gpu_ctx = if use_gpu {
+    let gpu_ctx = if use_gpu && sel.sha256 {
         match gpu::GpuHasher::try_new() {
             Ok(g) => {
                 println!(
@@ -564,7 +567,7 @@ fn hash_payload_parallel(
                 .map(|full| -> Result<PayloadEntry> {
                     let f =
                         File::open(full).with_context(|| format!("opening {}", full.display()))?;
-                    let md = hash_reader(f)?;
+                    let md = hash_reader_selected(f, sel)?;
                     let rel = to_posix_rel(bag_dir, full)?;
                     Ok(PayloadEntry {
                         path: rel,
@@ -590,7 +593,7 @@ fn hash_payload_parallel(
         .par_iter()
         .map(|full| -> Result<PayloadEntry> {
             let f = File::open(full).with_context(|| format!("opening {}", full.display()))?;
-            let md = hash_reader(f)?;
+            let md = hash_reader_selected(f, sel)?;
             let rel = to_posix_rel(bag_dir, full)?;
             Ok(PayloadEntry {
                 path: rel,
@@ -645,11 +648,11 @@ fn cmd_create(
     }
     let algs = hash_flags.resolve(&[HashAlg::Sha512, HashAlg::Sha3_512, HashAlg::Sha256])?;
     let user_tags = info.to_pairs()?;
-    let sha256_only = classic_only && sign_key.is_none() && algs == [HashAlg::Sha256];
+    let sel = HashSelection::from_algs(&algs, !classic_only || sign_key.is_some());
 
     let t0 = Instant::now();
     move_into_data_if_needed(dir)?;
-    let entries = hash_payload_parallel(dir, use_gpu, sha256_only)?;
+    let entries = hash_payload_parallel(dir, use_gpu, sel)?;
     let (payload_files, payload_bytes, merkle_root_opt) = write_bag_manifests_and_tags(
         dir,
         &algs,
@@ -723,9 +726,9 @@ fn cmd_update(
     existing_tags.extend(new_tags);
 
     let classic_only = !dir.join("pqc-merkle.json").is_file() && sign_key.is_none();
-    let sha256_only = classic_only && algs == [HashAlg::Sha256];
+    let sel = HashSelection::from_algs(&algs, !classic_only || sign_key.is_some());
     let t0 = Instant::now();
-    let entries = hash_payload_parallel(dir, use_gpu, sha256_only)?;
+    let entries = hash_payload_parallel(dir, use_gpu, sel)?;
     let (payload_files, payload_bytes, _) = write_bag_manifests_and_tags(
         dir,
         &algs,
@@ -894,10 +897,9 @@ fn cmd_validate(
         || info_merkle_root.is_some()
         || pubkey_override.is_some()
         || info_pqc_pubkey_sha512.is_some();
-    let sha256_only = !needs_merkle
-        && payload_manifests.len() == 1
-        && payload_manifests[0].0 == HashAlg::Sha256;
-    let hashed = hash_payload_parallel(dir, use_gpu, sha256_only)?;
+    let manifest_algs: Vec<HashAlg> = payload_manifests.iter().map(|(a, _)| *a).collect();
+    let sel = HashSelection::from_algs(&manifest_algs, needs_merkle);
+    let hashed = hash_payload_parallel(dir, use_gpu, sel)?;
     let by_path: BTreeMap<String, &PayloadEntry> =
         hashed.iter().map(|e| (e.path.clone(), e)).collect();
 
@@ -1199,7 +1201,10 @@ fn cmd_diff(dir: &Path) -> Result<()> {
         match expected.get(&rel) {
             None => untracked.push(rel),
             Some(exp) => {
-                let md = hash_reader(File::open(&full)?)?;
+                let md = hash_reader_selected(
+                    File::open(&full)?,
+                    HashSelection::from_algs(&[*alg], false),
+                )?;
                 if md.get(*alg) != exp {
                     modified.push(rel);
                 }

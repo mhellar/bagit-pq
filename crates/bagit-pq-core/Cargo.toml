@@ -6,6 +6,10 @@ license.workspace = true
 authors.workspace = true
 description.workspace = true
 
+[features]
+default = []
+parallel = ["dep:rayon", "blake3/rayon"]
+
 [dependencies]
 base64 = "0.22"
 blake3 = "1.5"
@@ -14,6 +18,7 @@ fips204 = "0.4"
 fips205 = "0.4"
 hex = "0.4"
 md-5 = "0.10"
+rayon = { version = "1.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
