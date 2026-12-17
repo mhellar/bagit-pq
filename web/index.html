@@ -69,16 +69,16 @@
 </header>
 
 <main>
-  <div class="kicker">RFC 8493 BagIt · SHA-512 / SHA3-512 / BLAKE3 · NIST FIPS 205 &amp; 204</div>
+  <div class="kicker">In Active Development · RFC 8493 BagIt · SHA-512 / SHA3-512 / BLAKE3 · NIST FIPS 205 &amp; 204</div>
   <h1>Zero-Install Post-Quantum BagIt Studio</h1>
-  <p class="lead">Runs 100% locally inside your browser via Rust compiled to WebAssembly. Files never leave your computer. Drop an artwork folder or files below to compute single-pass multi-hashes, build an RFC 8493 BagIt manifest + SHA3-512 Merkle root + CIDv1, and sign/verify with NIST post-quantum algorithms.</p>
+  <p class="lead">Runs 100% locally inside your browser via Rust compiled to WebAssembly. Files never leave your computer. Drop an artwork folder or files below to compute single-pass multi-hashes (MD5, SHA-1, SHA-256, SHA-512, SHA3-512 &amp; BLAKE3), build an RFC 8493 BagIt manifest + SHA3-512 Merkle root + CIDv1, and sign/verify with NIST post-quantum algorithms.</p>
 
-  <div class="drop" id="dropzone">
-    <b>Drop files here or click to select a folder / files</b>
+  <div class="drop" id="dropzone" role="button" tabindex="0">
+    <b>Drop files or folders here — or click to select files</b>
     <span>100% client-side in Rust WASM · zero network upload</span>
-    <input type="file" id="file-input" multiple webkitdirectory style="display:none">
-    <input type="file" id="file-input-any" multiple style="display:none">
   </div>
+  <input type="file" id="file-input" multiple webkitdirectory style="display:none">
+  <input type="file" id="file-input-any" multiple style="display:none">
 
   <div class="controls">
     <button class="btn" id="pick-folder" type="button">Select Folder</button>
@@ -132,13 +132,10 @@ const pqcDls = document.getElementById('pqc-downloads');
 const btnSign = document.getElementById('btn-sign');
 const btnVerify = document.getElementById('btn-verify');
 
+let wasmReady = false;
 let bagFiles = null;
 let keypairJson = null;
 let sigJson = null;
-
-await init();
-statusEl.textContent = 'READY · ' + version();
-statusEl.style.color = '#38e59d';
 
 function downloadText(filename, text) {
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
@@ -151,12 +148,22 @@ function downloadText(filename, text) {
 
 function renderTabs() {
   if (!bagFiles) return;
-  const keys = ['bag-info.txt', 'manifest-sha512.txt', 'manifest-sha3-512.txt', 'manifest-sha256.txt', 'manifest-blake3.txt', 'pqc-merkle.json'];
+  const keys = [
+    'bag-info.txt',
+    'manifest-sha512.txt',
+    'manifest-sha3-512.txt',
+    'manifest-sha256.txt',
+    'manifest-blake3.txt',
+    'manifest-md5.txt',
+    'manifest-sha1.txt',
+    'pqc-merkle.json'
+  ].filter(k => bagFiles[k] !== undefined);
   if (sigJson) keys.push('pqc-signature.json');
   tabRow.innerHTML = '';
   keys.forEach((k, idx) => {
     const b = document.createElement('button');
     b.className = 'btn';
+    b.type = 'button';
     b.textContent = k;
     b.onclick = () => { preview.textContent = k === 'pqc-signature.json' ? sigJson : bagFiles[k]; };
     tabRow.appendChild(b);
@@ -164,50 +171,125 @@ function renderTabs() {
   });
 }
 
-async function processFileList(fileList) {
-  const files = Array.from(fileList);
-  if (!files.length) return;
-  bagSum.textContent = `Hashing ${files.length} file(s) in Rust WASM (SHA-512 + SHA3-512 + SHA-256 + BLAKE3 + CIDv1)…`;
-  const t0 = performance.now();
-  const entries = [];
-  for (const f of files) {
-    const buf = new Uint8Array(await f.arrayBuffer());
-    const md = JSON.parse(hash_bytes_json(buf));
-    const rel = (f.webkitRelativePath && f.webkitRelativePath.length) ? f.webkitRelativePath : f.name;
-    entries.push({
-      path: 'data/' + rel.replace(/^\/+/, ''),
-      bytes: md.bytes,
-      sha512: md.sha512,
-      sha3_512: md.sha3_512,
-      sha256: md.sha256,
-      blake3: md.blake3,
-      cidv1: md.cidv1
-    });
+async function processItems(items) {
+  if (!items.length) return;
+  if (!wasmReady) {
+    bagSum.innerHTML = '<span class="err">WASM module is still initializing — please try again in a moment.</span>';
+    return;
   }
-  const today = new Date().toISOString().slice(0, 10);
-  const org = document.getElementById('org-input').value || '';
-  bagFiles = JSON.parse(build_bag_files_json(JSON.stringify(entries), today, org));
-  const ms = (performance.now() - t0).toFixed(1);
-  const mb = (bagFiles.payload_bytes / (1024 * 1024)).toFixed(2);
-  bagSum.innerHTML =
-    `<span class="ok">✓ HASHED IN ${ms} ms</span><br>` +
-    `Files: ${bagFiles.payload_files} (${mb} MB)<br>` +
-    `Payload-Oxum: ${bagFiles.payload_bytes}.${bagFiles.payload_files}<br>` +
-    `SHA3-512 Merkle Root:<br>${bagFiles.merkle_root_sha3_512}`;
+  try {
+    bagSum.textContent = `Hashing ${items.length} file(s) in Rust WASM (MD5 + SHA-1 + SHA-256 + SHA-512 + SHA3-512 + BLAKE3 + CIDv1)…`;
+    await new Promise(r => setTimeout(r, 10));
+    const t0 = performance.now();
+    const entries = [];
+    for (const item of items) {
+      const f = item.file;
+      const rel = item.relPath || (f.webkitRelativePath && f.webkitRelativePath.length ? f.webkitRelativePath : f.name);
+      const buf = new Uint8Array(await f.arrayBuffer());
+      const md = JSON.parse(hash_bytes_json(buf));
+      entries.push({
+        path: 'data/' + rel.replace(/^\/+/, ''),
+        bytes: md.bytes,
+        md5: md.md5 || '',
+        sha1: md.sha1 || '',
+        sha512: md.sha512,
+        sha3_512: md.sha3_512,
+        sha256: md.sha256,
+        blake3: md.blake3,
+        cidv1: md.cidv1
+      });
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const org = document.getElementById('org-input').value || '';
+    bagFiles = JSON.parse(build_bag_files_json(JSON.stringify(entries), today, org));
+    const ms = (performance.now() - t0).toFixed(1);
+    const mb = (bagFiles.payload_bytes / (1024 * 1024)).toFixed(2);
+    bagSum.innerHTML =
+      `<span class="ok">✓ HASHED IN ${ms} ms</span><br>` +
+      `Files: ${bagFiles.payload_files} (${mb} MB)<br>` +
+      `Payload-Oxum: ${bagFiles.payload_bytes}.${bagFiles.payload_files}<br>` +
+      `SHA3-512 Merkle Root:<br>${bagFiles.merkle_root_sha3_512}`;
 
-  bagDls.innerHTML = '';
-  for (const fn of ['bagit.txt', 'bag-info.txt', 'manifest-sha512.txt', 'manifest-sha3-512.txt', 'manifest-sha256.txt', 'pqc-merkle.json']) {
-    const b = document.createElement('button');
-    b.className = 'btn';
-    b.textContent = fn + ' ↓';
-    b.onclick = () => downloadText(fn, bagFiles[fn]);
-    bagDls.appendChild(b);
+    bagDls.innerHTML = '';
+    for (const fn of ['bagit.txt', 'bag-info.txt', 'manifest-sha512.txt', 'manifest-sha3-512.txt', 'manifest-sha256.txt', 'manifest-blake3.txt', 'pqc-merkle.json']) {
+      if (bagFiles[fn] === undefined) continue;
+      const b = document.createElement('button');
+      b.className = 'btn';
+      b.type = 'button';
+      b.textContent = fn + ' ↓';
+      b.onclick = () => downloadText(fn, bagFiles[fn]);
+      bagDls.appendChild(b);
+    }
+    sigJson = null;
+    btnSign.disabled = false;
+    btnVerify.disabled = true;
+    renderTabs();
+  } catch (err) {
+    console.error(err);
+    bagSum.innerHTML = `<span class="err">✗ Error hashing files: ${err && err.message ? err.message : err}</span>`;
   }
-  sigJson = null;
-  btnSign.disabled = false;
-  btnVerify.disabled = true;
-  renderTabs();
 }
+
+async function processFileList(fileList) {
+  const items = Array.from(fileList || []).map(f => ({
+    file: f,
+    relPath: (f.webkitRelativePath && f.webkitRelativePath.length) ? f.webkitRelativePath : f.name
+  }));
+  await processItems(items);
+}
+
+async function readDroppedEntries(dataTransfer) {
+  const dtItems = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  const entries = dtItems
+    .map(it => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
+    .filter(Boolean);
+  if (!entries.length) {
+    return Array.from((dataTransfer && dataTransfer.files) || []).map(f => ({ file: f, relPath: f.name }));
+  }
+  const out = [];
+  async function walk(entry, prefix) {
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      out.push({ file, relPath: prefix + entry.name });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      let batch;
+      do {
+        batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        for (const child of batch) {
+          await walk(child, prefix + entry.name + '/');
+        }
+      } while (batch.length > 0);
+    }
+  }
+  for (const e of entries) {
+    await walk(e, '');
+  }
+  return out;
+}
+
+const drop = document.getElementById('dropzone');
+const inpDir = document.getElementById('file-input');
+const inpAny = document.getElementById('file-input-any');
+document.getElementById('pick-folder').addEventListener('click', () => inpDir.click());
+document.getElementById('pick-files').addEventListener('click', () => inpAny.click());
+drop.addEventListener('click', () => inpAny.click());
+drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); inpAny.click(); } });
+inpDir.addEventListener('change', async e => { await processFileList(e.target.files); e.target.value = ''; });
+inpAny.addEventListener('change', async e => { await processFileList(e.target.files); e.target.value = ''; });
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', async e => {
+  e.preventDefault();
+  drop.classList.remove('over');
+  try {
+    const items = await readDroppedEntries(e.dataTransfer);
+    await processItems(items);
+  } catch (err) {
+    console.error(err);
+    bagSum.innerHTML = `<span class="err">✗ Drop failed: ${err}</span>`;
+  }
+});
 
 btnSign.addEventListener('click', () => {
   if (!bagFiles) return;
@@ -237,6 +319,7 @@ btnSign.addEventListener('click', () => {
       for (const [fn, content] of [['pqc-signature.json', sigJson], ['pqc-pubkey.json', pubOnly], ['studio.key.json (PRIVATE)', keypairJson]]) {
         const b = document.createElement('button');
         b.className = 'btn';
+        b.type = 'button';
         b.textContent = fn + ' ↓';
         b.onclick = () => downloadText(fn.split(' ')[0], content);
         pqcDls.appendChild(b);
@@ -260,17 +343,17 @@ btnVerify.addEventListener('click', () => {
     `<span class="${!tampered ? 'ok' : 'err'}">${!tampered ? '✓ TAMPER REJECTED (+1 byte)' : '✗ TAMPER MISSED'}</span>`;
 });
 
-const drop = document.getElementById('dropzone');
-const inpDir = document.getElementById('file-input');
-const inpAny = document.getElementById('file-input-any');
-document.getElementById('pick-folder').onclick = () => inpDir.click();
-document.getElementById('pick-files').onclick = () => inpAny.click();
-drop.onclick = () => inpAny.click();
-inpDir.onchange = e => processFileList(e.target.files);
-inpAny.onchange = e => processFileList(e.target.files);
-drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
-drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); processFileList(e.dataTransfer.files); };
+try {
+  await init();
+  wasmReady = true;
+  statusEl.textContent = 'READY · ' + version();
+  statusEl.style.color = '#38e59d';
+} catch (err) {
+  console.error(err);
+  statusEl.textContent = 'WASM LOAD FAILED';
+  statusEl.style.color = '#ff6b6b';
+  bagSum.innerHTML = `<span class="err">✗ Failed to load WebAssembly module: ${err}</span>`;
+}
 </script>
 </body>
 </html>
