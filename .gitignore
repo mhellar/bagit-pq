@@ -1,4 +1,5 @@
 /target
 /bin
+/dist
 *.key.json
 .DS_Store
