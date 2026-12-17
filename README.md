@@ -1,8 +1,14 @@
 # bagit-pq
 
-**Drop-in modern RFC 8493 BagIt (`bagit-python` replacement) rebuilt in Rust + WebAssembly with parallel multi-hashing, legacy MD5/SHA-1 bag compatibility, SHA3-512 Merkle roots, IPLD CIDv1, and NIST Post-Quantum Cryptography (FIPS 205 & FIPS 204).**
+> **Status: In active development (`v0.3.1`)** — an open-source research tool and drop-in Rust + WebAssembly replacement for the Library of Congress's archived `bagit-python` client.
 
-Built for museum time-based media conservators, digital archivists, and artists who need fast, zero-dependency, long-horizon archival packaging without blockchains, tokens, or Python environment headaches.
+### Top Features
+- **Full RFC 8493 + `bagit-python` parity:** Single zero-dependency binary (Windows, macOS ARM64/Intel, Linux) supporting `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3`, `--processes`, all 11 standard `bag-info.txt` metadata flags + `--tag`, folded/repeated tags, percent-encoding, `validate --fast`, `validate --completeness-only`, `update`, `fetch`, `info [--json]`, `diff`, and `--classic-only`.
+- **Built-in NIST post-quantum keygen & fail-closed signing:** Pure-Rust **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** & **NIST FIPS 204 (`ML-DSA-87`)** key generation (`keygen`), Merkle-manifest signing (`--sign`), and fail-closed verification (`--pubkey` rejects stripped signatures, stripped Merkle manifests, wrong keys, and algorithm mismatches) — zero OpenSSL/C dependencies.
+- **Quantum-resistant 512-bit fixity & content addressing:** Single-pass parallel multi-hashing (`SHA-512`, `SHA3-512`, `BLAKE3`, alongside standard `SHA-256` and legacy `MD5`/`SHA-1`), deterministic `SHA3-512` Merkle roots, and IPLD `CIDv1` identifiers.
+- **Fast multi-core CPU hashing:** Selective parallel multi-algorithm hashing (`rayon::scope` + `blake3/rayon`) reaching **`2.01 GB/s`** (`--blake3`) and **`198 MB/s`** (4 simultaneous hashes + Merkle) on a single 512 MB file on NVMe SSD.
+- **Zero-install WebAssembly studio:** Runs 100% locally in the browser ([live demo](https://hellarstudios.com/bagit-pq/)) — hash folders, generate RFC 8493 manifests, create FIPS 204/205 keys, sign, and verify without uploading files.
+- **Experimental cross-platform `--gpu` compute:** Built-in `wgpu` WGSL batched SHA-256 shader (Vulkan / DX12 / Metal) with automatic NIST self-test and CPU fallback.
 
 ## Complete RFC 8493 + `bagit-python` Parity
 - **All standard & legacy hashes in a single parallel disk read (`--processes N`):** `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3` (defaults to modern `sha512,sha3-512,sha256` on create; automatically verifies legacy `md5` / `sha1` bags from 2005–2020).
