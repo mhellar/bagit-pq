@@ -29,15 +29,22 @@
 - **WebAssembly (`wasm32`) Browser Studio (`web/index.html`):** Run the exact same Rust core 100% locally in Chrome/Firefox/Safari — files never leave the user's machine.
 
 ## Honest Technical Positioning & Benchmarks
-- **Hashes vs. Signatures:** Symmetric hashes (`SHA-256`, `SHA-512`, `SHA3-512`, `BLAKE3`) are **quantum-resistant**, not "post-quantum" in the asymmetric sense — `SHA-256` retains ~128-bit preimage security against Grover's algorithm and is not considered broken. Including `SHA-512` and `SHA3-512` adds ~256-bit quantum preimage margin and algorithmic diversity (SHA-2 + Keccak). The actual **post-quantum cryptography** in `bagit-pq` is the **digital signature layer** (**NIST FIPS 205 `SLH-DSA`** & **NIST FIPS 204 `ML-DSA`**), replacing RSA/ECDSA signatures that Shor's algorithm would break.
-- **CPU vs. `--gpu` (measured in `v0.3.3` on NVMe SSD, i7-11700K + NVIDIA RTX 3070, Vulkan):**
-  - **1 × 512 MB single master (`--blake3` `mmap` + multi-core):** **`85.4 ms` (`5.85 GB/s`)** create / **`76.7 ms` (`6.5 GB/s`)** validate
-  - **1 × 512 MB single master (`--sha256` / `--sha512`):** **`436.7 ms` (`1.14 GB/s`)** / **`975.1 ms` (`525 MB/s`)**
-  - **1 × 512 MB single master (4 simultaneous hashes: `sha512 + sha3-512 + sha256 + blake3` + Merkle):** **`1.91–2.22 s` (`231–268 MB/s`)** portable binary, or **`1.65 s` (`310 MB/s`)** when compiled locally with `RUSTFLAGS="-C target-cpu=native"` (unlocks AVX-512VL Keccak assembly)
-  - **500 × 512 KB medium files (`250 MB`):** **`42.6 ms` (`5.87 GB/s`)** SHA-256 / **`239.6 ms` (`1.04 GB/s`)** 3-hash (`sha512 + sha3-512 + sha256` + Merkle) on CPU
-  - **200 × 2 MB DPX sequence (`400 MB`, SHA-256):** **`184.3 ms` (`2.12 GB/s`)** on CPU vs. `1.68 s` total on GPU (`546.5 ms` GPU dispatch)
-  - **2,000 × 64 KB archive (`125 MB`, SHA-256 validate):** **`120.4 ms` (`1.04 GB/s`)** on CPU vs. `988 ms` total on GPU (`~78 ms` / `1.6 GB/s` PCIe-bound GPU dispatch once Vulkan initializes)
-  - **Bottom line:** Use default **CPU (`mmap` + thread-local buffers + `rayon` + native asm)** for everyday museum ingest. Treat `--gpu` as an **experimental research backend** aimed at very high file-count collections (`10,000+` small files). On AVX-512 workstations, building from source with `RUSTFLAGS="-C target-cpu=native" cargo build --release -p bagit-pq-cli` unlocks AVX-512VL `SHA3-512` (~35% faster single-file multi-hash).
+- **Why explore this now?** TLS/SSL is where post-quantum migration is most urgent for *confidentiality* ("harvest now, decrypt later"), whereas archives have a different problem with a much longer clock: museum accession packages and artist archives need fixity and authenticity proofs that remain verifiable for decades. Adding an extra `SHA-512` / `SHA3-512` manifest and an optional NIST FIPS 205 (`SLH-DSA`) / FIPS 204 (`ML-DSA`) signature layer costs almost nothing, stays 100% backward-compatible with classic RFC 8493 tooling, and lets the preservation field test post-quantum provenance and long-term key stewardship (out-of-band public key fingerprints, re-signing, RFC 3161 timestamps) early.
+- **Hashes vs. Signatures:** Cryptographic hash functions (`SHA-256`, `SHA-512`, `SHA3-512`, `BLAKE3`) are **quantum-resistant**, not "post-quantum" in the asymmetric sense — `SHA-256` retains ~128-bit preimage security against Grover's algorithm and is not considered broken. Including `SHA-512` and `SHA3-512` adds ~256-bit quantum preimage margin and algorithmic diversity (SHA-2 + Keccak) in case any future cryptanalytic break affects one family. Standard RFC 8493 BagIt provides fixity only; the actual **post-quantum cryptography** in `bagit-pq` is its optional **digital signature layer** (**NIST FIPS 205 `SLH-DSA`** & **NIST FIPS 204 `ML-DSA`**), offering an alternative to external GPG/RSA/ECDSA detached signing that Shor's algorithm would break.
+
+### Benchmarks (`v0.3.3`)
+*Measured on Windows 11, Intel i7-11700K (16 threads, SHA-NI) + NVIDIA RTX 3070 (Vulkan), NVMe SSD with **warm OS page cache** to isolate hashing and syscall overhead. Cold HDD, LTO staging, or 10GbE NAS ingest will be storage-bound.*
+
+| Workload | CPU (`rayon` + `mmap` + asm) | Experimental `--gpu` (Vulkan) |
+| :--- | :--- | :--- |
+| **1 × 512 MB** (`--blake3` classic) | **`85.4 ms` (`5.85 GB/s`)** create / **`76.7 ms` (`6.5 GB/s`)** validate | — |
+| **1 × 512 MB** (`--sha256` / `--sha512`) | **`436.7 ms` (`1.14 GB/s`)** / **`975.1 ms` (`525 MB/s`)** | — |
+| **1 × 512 MB** (4-hash: `sha512 + sha3-512 + sha256 + blake3` + Merkle) | **`1.91–2.22 s` (`231–268 MB/s`)** portable · **`1.65 s` (`310 MB/s`)** with `target-cpu=native` (AVX-512VL) | — |
+| **500 × 512 KB** (`250 MB`, `SHA-256` / 3-hash + Merkle) | **`42.6 ms` (`5.87 GB/s`)** / **`239.6 ms` (`1.04 GB/s`)** | — |
+| **200 × 2 MB DPX** (`400 MB`, `SHA-256`) | **`184.3 ms` (`2.12 GB/s`)** | `1.68 s` total (`546.5 ms` GPU dispatch) |
+| **2,000 × 64 KB** (`125 MB`, `SHA-256` validate) | **`120.4 ms` (`1.04 GB/s`)** | `988 ms` total (`~78 ms` / `1.6 GB/s` PCIe-bound dispatch) |
+
+**Bottom line:** On modern CPUs with hardware SHA extensions (Intel/AMD SHA-NI, Apple Silicon ARMv8 Crypto / `FEAT_SHA3`), default **CPU** beats `--gpu` across nearly all workloads because Vulkan GPU hashing is PCIe-upload-bound. Keep `--gpu` as an experimental cross-platform WGSL compute backend (primarily useful for research or older non-SHA-NI CPUs paired with a discrete GPU). On AVX-512 workstations, compiling locally with `RUSTFLAGS="-C target-cpu=native" cargo build --release -p bagit-pq-cli` unlocks AVX-512VL `SHA3-512` (~35% faster single-file multi-hash).
 
 ## CLI Quickstart
 ```bash
