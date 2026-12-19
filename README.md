@@ -78,5 +78,55 @@ bagit-pq info ./artwork_master --json
 bagit-pq diff ./artwork_master
 ```
 
+## Signing a Bag & Sharing Keys (Guide for Conservators & Archivists)
+
+Standard BagIt (`manifest-*.txt`) proves **fixity** — that files haven't changed since the manifest was written. Adding a post-quantum signature adds **authenticity** — proving *who* sealed the package (e.g., an artist's studio at acquisition, or a museum conservation lab at ingest) and ensuring neither the files nor the manifests were silently replaced later.
+
+### 1. Create a Studio or Institutional Keypair (One-Time Setup)
+```bash
+bagit-pq keygen --alg slh-dsa-shake-256s --out ./offline-keys/museum-tbm
+```
+This writes two files and prints a `Public Key SHA-512` fingerprint:
+- **`museum-tbm.key.json` (PRIVATE KEY — keep offline):** Treat this like the vault key. Store it on an encrypted offline drive or institutional vault/password manager. **Never** copy it inside a bag, email it, or commit it to Git.
+- **`museum-tbm.pub.json` (PUBLIC KEY — safe to share widely):** Anyone can use this file to verify bags you signed, and no one can use it to forge signatures.
+
+**Choosing an algorithm:**
+- **`slh-dsa-shake-256s` (NIST FIPS 205, default):** Hash-based, minimal cryptographic assumptions — the most conservative choice for long-horizon accession archives (`~2–3 s` to sign, `29.8 KB` signature).
+- **`ml-dsa-87` (NIST FIPS 204):** Lattice-based, very fast (`~15 ms`, `4.6 KB` signature) — well suited to high-volume ingest or in-browser signing.
+
+### 2. Sign a Bag at Ingest or Loan Transfer
+```bash
+bagit-pq create ./2026-042_artwork_master \
+  --sign ./offline-keys/museum-tbm.key.json \
+  --source-organization "Example Museum — Time-Based Media Conservation" \
+  --contact-name "Conservation Lab" \
+  --external-identifier "ACC-2026.042"
+```
+This creates standard RFC 8493 manifests (`manifest-sha512.txt`, `manifest-sha3-512.txt`, `manifest-sha256.txt`) alongside three tag files:
+- `pqc-merkle.json` — deterministic `SHA3-512` Merkle tree covering every payload file and its digests.
+- `pqc-signature.json` — the FIPS 205 or FIPS 204 signature over `pqc-merkle.json`.
+- `pqc-pubkey.json` — a reference copy of the public key (and its fingerprint recorded in `bag-info.txt`).
+
+Classic BagIt tools that don't know about `bagit-pq` can still read and validate the standard manifests without issue.
+
+### 3. Share the Public Key Out-of-Band (Critical Step)
+A signature verified *only* against the `pqc-pubkey.json` sitting inside the same bag proves internal consistency, **not** signer identity — because someone who alters the drive or storage server could swap both the files and the bundled public key.
+
+To anchor identity, deliver or publish the **public key (`*.pub.json`)** or its **`Public Key SHA-512` fingerprint** on a channel separate from the bag itself:
+- **Collection Management System & Dossier:** Record the signer's `Public Key SHA-512` fingerprint (and attach `*.pub.json`) inside TMS, EmbARK, ArchivesSpace, or the signed acquisition / loan agreement PDF.
+- **Artist-to-Museum Transfers:** Ship the hard drive with the signed bag, and send `artist-studio.pub.json` (or its SHA-512 fingerprint) separately via email, conservation intake form, or the artist's official website.
+- **Institutional Registry:** Publish your department's current and retired `*.pub.json` files on an official museum webpage or institutional GitHub repository so future conservators and borrowers can cross-check them decades later.
+
+### 4. Verify a Received Bag (Fail-Closed Pinning)
+Always pass `--pubkey` pointing to your **independently obtained** copy of the signer's public key:
+```bash
+bagit-pq validate ./2026-042_artwork_master --pubkey ./trusted-keys/artist-studio.pub.json
+```
+With `--pubkey` pinned, validation is **fail-closed** — it rejects modified payload files, tampered tag files, a swapped key, an algorithm mismatch, or an attacker stripping `pqc-signature.json` or `pqc-merkle.json` out of the bag.
+
+### 5. Long-Term Stewardship Notes
+- **Proving *when* a bag was signed:** Signatures prove *who* signed, not *when*. For formal accession records, you can pair `pqc-signature.json` with an **RFC 3161 trusted timestamp** (`.tsr`) stored alongside the bag or in the object dossier.
+- **Keep retired public keys forever:** When a lab rotates signing keys (e.g., staff turnover or new institutional policy), archive the old `*.pub.json` permanently in your CMS/registry. Future conservators only ever need the old **public** key — never the retired private key — to verify historical bags.
+
 ## License
 Dual-licensed under **MIT OR Apache-2.0**.
