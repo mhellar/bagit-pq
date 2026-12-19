@@ -1,14 +1,14 @@
 # bagit-pq
 
-> **Status: In active development (`v0.3.3`)** — an open-source research tool and drop-in Rust + WebAssembly replacement for the Library of Congress's archived `bagit-python` client.
+> **Status: In active development (`v0.4.0`)** — an open-source research tool and drop-in Rust + WebAssembly replacement for the Library of Congress's archived `bagit-python` client.
 
 ### Top Features
-- **Full RFC 8493 + `bagit-python` parity:** Single zero-dependency binary (`~3–5 MB`, Windows / macOS ARM64 & Intel / Linux) supporting `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3`, `--processes`, all 11 standard `bag-info.txt` metadata flags + `--tag`, folded/repeated tags, percent-encoding, `validate --fast`, `validate --completeness-only`, `update`, `fetch`, `info [--json]`, parallel `diff`, and `--classic-only`.
-- **Built-in NIST post-quantum keygen & fail-closed signing:** Pure-Rust **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** & **NIST FIPS 204 (`ML-DSA-87`)** key generation (`keygen`), Merkle-manifest signing (`--sign`), and fail-closed verification (`--pubkey` rejects stripped signatures, stripped Merkle manifests, wrong keys, and algorithm mismatches) — zero OpenSSL/C runtime dependencies.
-- **Quantum-resistant 512-bit fixity & content addressing:** Single-pass parallel multi-hashing (`SHA-512`, `SHA3-512`, `BLAKE3`, alongside standard `SHA-256` and legacy `MD5`/`SHA-1`), deterministic `SHA3-512` Merkle roots, and IPLD `CIDv1` identifiers.
-- **High-throughput native hashing (`v0.3.3`):** Zero-copy `mmap` (`memmap2` + `blake3::update_mmap_rayon`), recycled thread-local scratch buffers (`FILE_FLAG_SEQUENTIAL_SCAN`), barrier-free multi-algorithm parallelism, hardware assembly (`keccak-asm` + `sha2/asm`, including Apple Silicon `FEAT_SHA3` & ARMv8 Crypto), and largest-file-first (LPT) scheduling — reaching **`5.85–6.5 GB/s`** (`--blake3`), **`5.87 GB/s`** (medium-file `SHA-256`), **`1.04 GB/s`** (multi-file 3-hash + Merkle), and **`268–310 MB/s`** (single-file 4-hash + Merkle).
-- **Zero-install WebAssembly studio:** Runs 100% locally in the browser with WASM SIMD128 ([live demo](https://hellarstudios.com/bagit-pq/)) — hash folders, generate RFC 8493 manifests, create FIPS 204/205 keys, sign, and verify without uploading files.
-- **Experimental cross-platform `--gpu` compute:** Pipelined, bounded-RAM `wgpu` WGSL batched SHA-256 shader (Vulkan / DX12 / Metal, zero-spill 16-register `vec4<u32>` kernel, reusable VRAM buffers, parallel CPU word packing) with automatic NIST FIPS 180-4 self-test and CPU fallback.
+- **Full RFC 8493 + `bagit-python` parity:** Single zero-dependency binary (`~5–7 MB`, Windows / macOS ARM64 & Intel / Linux) supporting `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3`, `--processes`, all 11 standard `bag-info.txt` metadata flags + `--tag`, folded/repeated tags, percent-encoding, `validate --fast`, `validate --completeness-only`, `update`, `fetch`, `info [--json]`, parallel `diff`, and `--classic-only`.
+- **Built-in NIST post-quantum keygen, fail-closed signing & multi-party chain of custody (`cosign`):** Pure-Rust **NIST FIPS 205 (`SLH-DSA-SHAKE-256s`)** & **NIST FIPS 204 (`ML-DSA-87`)** key generation (`keygen`), primary signing (`--sign`), hash-chained multi-party custody co-signatures (`cosign` → `pqc-custody.json`, e.g., Artist Studio + Museum Conservator + Registrar), and fail-closed verification (`--pubkey` & repeatable `--require-pubkey`) — zero OpenSSL/C runtime dependencies.
+- **Built-in RFC 3161 trusted timestamps & RFC 4998 archival renewals (`timestamp`):** Pure-Rust ASN.1 DER SHA-512 timestamping (`--timestamp` / `timestamp --renew` via any TSA, defaulting to `https://freetsa.org/tsr`) with offline DER `TSTInfo` imprint & serial verification during `validate`.
+- **Native Library of Congress PREMIS 3.0 XML export (`premis`):** Exports schema-aligned PREMIS 3.0 XML (`--verify` logs live fixity-check outcomes) covering multi-hash `<fixity>`, `CIDv1`, PQC signatures, custody co-signatures, RFC 3161 timestamps, and agents for Archivematica / Preservica / Fedora ingest.
+- **High-throughput native hashing:** Zero-copy `mmap` (`memmap2` + `blake3::update_mmap_rayon`), recycled thread-local scratch buffers (`FILE_FLAG_SEQUENTIAL_SCAN`), barrier-free multi-algorithm parallelism, hardware assembly (`keccak-asm` + `sha2/asm`, including Apple Silicon `FEAT_SHA3` & ARMv8 Crypto), and largest-file-first (LPT) scheduling — reaching **`5.85–6.5 GB/s`** (`--blake3`), **`5.87 GB/s`** (medium-file `SHA-256`), **`1.04 GB/s`** (multi-file 3-hash + Merkle), and **`268–310 MB/s`** (single-file 4-hash + Merkle).
+- **Zero-install WebAssembly studio & experimental `--gpu`:** Runs 100% locally in the browser with WASM SIMD128 ([live demo](https://hellarstudios.com/bagit-pq/)) plus an experimental cross-platform `wgpu` WGSL batched SHA-256 backend (Vulkan / DX12 / Metal) with NIST self-test and CPU fallback.
 
 ## Complete RFC 8493 + `bagit-python` Parity
 - **All standard & legacy hashes in a single parallel disk read (`--processes N`):** `--md5`, `--sha1`, `--sha256`, `--sha512`, `--sha3-512`, `--blake3` (defaults to modern `sha512,sha3-512,sha256` on create; automatically verifies legacy `md5` / `sha1` bags from 2005–2020).
@@ -72,7 +72,22 @@ bagit-pq --gpu validate ./dpx_sequence                         # verify on DX12 
 # 5. Update metadata / re-bag in place (bagit.py --save)
 bagit-pq update ./artwork_master --contact-email "mark@hellarstudios.com" --sign ./keys/studio.key.json
 
-# 6. Holey bags (fetch.txt), bag inspection, and fixity diff
+# 6. Multi-party chain-of-custody co-signing, RFC 3161 timestamps, and PREMIS 3.0 XML export
+bagit-pq cosign ./artwork_master \
+  --sign ./keys/museum.key.json \
+  --signer "Example Museum TBM Conservation" \
+  --role "Museum Conservator" \
+  --note "Accessioned & verified on ingest" \
+  --timestamp
+
+bagit-pq validate ./artwork_master \
+  --require-pubkey ./keys/studio.pub.json \
+  --require-pubkey ./keys/museum.pub.json
+
+bagit-pq timestamp ./artwork_master --renew     # RFC 4998-style archival renewal token
+bagit-pq premis ./artwork_master --verify       # exports Library of Congress PREMIS 3.0 premis.xml
+
+# 7. Holey bags (fetch.txt), bag inspection, and fixity diff
 bagit-pq fetch ./artwork_master --generate https://archive.example.org/bags/001
 bagit-pq info ./artwork_master --json
 bagit-pq diff ./artwork_master
@@ -117,15 +132,29 @@ To anchor identity, deliver or publish the **public key (`*.pub.json`)** or its 
 - **Artist-to-Museum Transfers:** Ship the hard drive with the signed bag, and send `artist-studio.pub.json` (or its SHA-512 fingerprint) separately via email, conservation intake form, or the artist's official website.
 - **Institutional Registry:** Publish your department's current and retired `*.pub.json` files on an official museum webpage or institutional GitHub repository so future conservators and borrowers can cross-check them decades later.
 
-### 4. Verify a Received Bag (Fail-Closed Pinning)
-Always pass `--pubkey` pointing to your **independently obtained** copy of the signer's public key:
+### 4. Verify a Received Bag & Co-Sign Chain of Custody (Fail-Closed)
+Always pass `--pubkey` (for the primary signature) and/or repeatable `--require-pubkey` (for multi-party custody co-signatures) pointing to your **independently obtained** copies of the signers' public keys:
 ```bash
-bagit-pq validate ./2026-042_artwork_master --pubkey ./trusted-keys/artist-studio.pub.json
+# Museum conservator co-signs upon accession & appends an RFC 3161 trusted timestamp
+bagit-pq cosign ./2026-042_artwork_master \
+  --sign ./offline-keys/museum-tbm.key.json \
+  --signer "Example Museum TBM Conservation" \
+  --role "Museum Conservator" \
+  --note "Accessioned and verified on ingest" \
+  --timestamp
+
+# Fail-closed check requiring BOTH the artist studio AND museum conservator signatures + offline RFC 3161 check
+bagit-pq validate ./2026-042_artwork_master \
+  --require-pubkey ./trusted-keys/artist-studio.pub.json \
+  --require-pubkey ./trusted-keys/museum-tbm.pub.json
+
+# Export a Library of Congress PREMIS 3.0 XML record for Archivematica / Preservica / dossier
+bagit-pq premis ./2026-042_artwork_master --verify --out ./2026-042_premis.xml
 ```
-With `--pubkey` pinned, validation is **fail-closed** — it rejects modified payload files, tampered tag files, a swapped key, an algorithm mismatch, or an attacker stripping `pqc-signature.json` or `pqc-merkle.json` out of the bag.
+With `--pubkey` / `--require-pubkey` pinned, validation is **fail-closed** — it rejects modified payload files, tampered tag files, broken custody links, tampered RFC 3161 tokens, swapped keys, algorithm mismatches, or an attacker stripping `pqc-signature.json`, `pqc-custody.json`, or `pqc-merkle.json`.
 
 ### 5. Long-Term Stewardship Notes
-- **Proving *when* a bag was signed:** Signatures prove *who* signed, not *when*. For formal accession records, you can pair `pqc-signature.json` with an **RFC 3161 trusted timestamp** (`.tsr`) stored alongside the bag or in the object dossier.
+- **Proving *when* a bag was signed (built-in RFC 3161 + renewals):** Pass `--timestamp` on `create` / `cosign` (or run `bagit-pq timestamp ./bag`) to record a signed **RFC 3161 `.tsr`** token alongside `pqc-timestamp.json`. Years later — before a TSA certificate expires — run `bagit-pq timestamp ./bag --renew` to chain a new RFC 3161 token over `pqc-merkle.json` + the previous `.tsr` (RFC 4998 archival renewal pattern).
 - **Keep retired public keys forever:** When a lab rotates signing keys (e.g., staff turnover or new institutional policy), archive the old `*.pub.json` permanently in your CMS/registry. Future conservators only ever need the old **public** key — never the retired private key — to verify historical bags.
 
 ## License

@@ -2,12 +2,14 @@ mod gpu;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bagit_pq_core::{
-    build_merkle_manifest, format_bag_info_pairs, format_bagit_txt, format_fetch_txt,
+    append_custody_attestation, build_merkle_manifest, build_premis_xml, build_tsq_sha512,
+    compute_renewal_imprint_sha512, format_bag_info_pairs, format_bagit_txt, format_fetch_txt,
     format_manifest, hash_bytes_selected, hash_file_selected, hash_file_with_len, keygen,
-    parse_bag_info,
-    parse_bagit_txt, parse_fetch_txt, parse_manifest, sign_bytes, verify_bytes, FetchEntry,
-    HashAlg, HashSelection, MerkleManifest, PayloadEntry, PqcAlg, PqcKeypairFile,
-    PqcPublicKeyFile, PqcSignatureFile,
+    parse_bag_info, parse_bagit_txt, parse_fetch_txt, parse_manifest, sha512_bytes, sign_bytes,
+    verify_bytes, verify_custody_chain, verify_tsr_imprint, CustodyChainFile, FetchEntry, HashAlg,
+    HashSelection, MerkleManifest, PayloadEntry, PqcAlg, PqcKeypairFile, PqcPublicKeyFile,
+    PqcSignatureFile, PremisExportInput, TimestampManifestFile, TimestampRecord, DEFAULT_TSA_URL,
+    TIMESTAMP_SCHEMA,
 };
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
@@ -188,13 +190,19 @@ enum Commands {
         /// Optional path to a PQC private keypair JSON (*.key.json) to sign pqc-merkle.json
         #[arg(long)]
         sign: Option<PathBuf>,
+        /// Fetch an RFC 3161 SHA-512 trusted timestamp over pqc-merkle.json after creating the bag
+        #[arg(long)]
+        timestamp: bool,
+        /// RFC 3161 Timestamp Authority (TSA) URL (default: https://freetsa.org/tsr)
+        #[arg(long, default_value = DEFAULT_TSA_URL)]
+        tsa_url: String,
         /// Skip writing pqc-merkle.json (strict classic RFC 8493 bag only)
         #[arg(long)]
         classic_only: bool,
         #[command(flatten)]
         info: BagInfoArgs,
     },
-    /// Validate an RFC 8493 bag (supports --fast, --completeness-only, legacy MD5/SHA-1, Merkle & PQC)
+    /// Validate an RFC 8493 bag (supports --fast, --completeness-only, Merkle, PQC custody & RFC 3161)
     #[command(visible_alias = "verify")]
     Validate {
         /// Path to BagIt directory
@@ -205,9 +213,57 @@ enum Commands {
         /// RFC 8493 completeness check: verify all manifest & tag files exist without re-hashing payload
         #[arg(long)]
         completeness_only: bool,
-        /// Optional out-of-band public key JSON (*.pub.json) to pin signer identity (fail-closed)
+        /// Optional out-of-band public key JSON (*.pub.json) to pin primary signer identity (fail-closed)
         #[arg(long)]
         pubkey: Option<PathBuf>,
+        /// Required co-signer public key JSON (*.pub.json) in pqc-custody.json (repeatable, fail-closed)
+        #[arg(long = "require-pubkey")]
+        require_pubkeys: Vec<PathBuf>,
+    },
+    /// Append a multi-party chain-of-custody post-quantum co-signature (pqc-custody.json)
+    Cosign {
+        /// Path to existing BagIt directory containing pqc-merkle.json
+        dir: PathBuf,
+        /// Path to signer's PQC private keypair JSON (*.key.json)
+        #[arg(long)]
+        sign: PathBuf,
+        /// Name of signing person, studio, or institution (e.g. "SFMOMA TBM Conservation")
+        #[arg(long)]
+        signer: String,
+        /// Custody role (e.g. "Artist Studio", "Museum Conservator", "Registrar", "Borrower")
+        #[arg(long, default_value = "Conservator")]
+        role: String,
+        /// Custody event note (e.g. "Accessioned and verified on ingest")
+        #[arg(long, default_value = "Attested custody and verified bag integrity")]
+        note: String,
+        /// Also fetch/renew an RFC 3161 trusted timestamp after co-signing
+        #[arg(long)]
+        timestamp: bool,
+        /// RFC 3161 Timestamp Authority (TSA) URL (default: https://freetsa.org/tsr)
+        #[arg(long, default_value = DEFAULT_TSA_URL)]
+        tsa_url: String,
+    },
+    /// Request or renew an RFC 3161 SHA-512 trusted timestamp (pqc-timestamp.json + .tsr/.tsq)
+    Timestamp {
+        /// Path to existing BagIt directory containing pqc-merkle.json
+        dir: PathBuf,
+        /// RFC 3161 Timestamp Authority (TSA) URL (default: https://freetsa.org/tsr)
+        #[arg(long, default_value = DEFAULT_TSA_URL)]
+        tsa_url: String,
+        /// Append an RFC 4998-style archival renewal timestamp chained over the previous .tsr token
+        #[arg(long)]
+        renew: bool,
+    },
+    /// Export Library of Congress PREMIS 3.0 XML preservation metadata & events for a bag
+    Premis {
+        /// Path to existing BagIt directory
+        dir: PathBuf,
+        /// Output XML file path (default: <dir>/premis.xml; pass "-" for stdout)
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Run full cryptographic verification first and record a live fixity-check PASS event in PREMIS
+        #[arg(long)]
+        verify: bool,
     },
     /// Update an existing bag's metadata, manifests, tagmanifests, and optional PQC signature (bagit.py --save)
     Update {
@@ -218,6 +274,12 @@ enum Commands {
         /// Optional PQC keypair JSON (*.key.json) to (re-)sign pqc-merkle.json
         #[arg(long)]
         sign: Option<PathBuf>,
+        /// Fetch/renew an RFC 3161 SHA-512 trusted timestamp after updating
+        #[arg(long)]
+        timestamp: bool,
+        /// RFC 3161 Timestamp Authority (TSA) URL (default: https://freetsa.org/tsr)
+        #[arg(long, default_value = DEFAULT_TSA_URL)]
+        tsa_url: String,
         #[command(flatten)]
         info: BagInfoArgs,
     },
@@ -692,6 +754,8 @@ fn cmd_create(
     dir: &Path,
     hash_flags: &HashFlags,
     sign_key: Option<&Path>,
+    do_timestamp: bool,
+    tsa_url: &str,
     classic_only: bool,
     info: &BagInfoArgs,
     use_gpu: bool,
@@ -701,7 +765,8 @@ fn cmd_create(
     }
     let algs = hash_flags.resolve(&[HashAlg::Sha512, HashAlg::Sha3_512, HashAlg::Sha256])?;
     let user_tags = info.to_pairs()?;
-    let sel = HashSelection::from_algs(&algs, !classic_only || sign_key.is_some());
+    let need_merkle = !classic_only || sign_key.is_some() || do_timestamp;
+    let sel = HashSelection::from_algs(&algs, need_merkle);
 
     let t0 = Instant::now();
     move_into_data_if_needed(dir)?;
@@ -710,7 +775,7 @@ fn cmd_create(
         dir,
         &algs,
         &entries,
-        classic_only,
+        !need_merkle,
         sign_key,
         user_tags,
     )?;
@@ -742,6 +807,9 @@ fn cmd_create(
     if sign_key.is_some() {
         println!("  PQC Signature:   pqc-signature.json");
     }
+    if do_timestamp {
+        cmd_timestamp(dir, tsa_url, false)?;
+    }
     Ok(())
 }
 
@@ -749,6 +817,8 @@ fn cmd_update(
     dir: &Path,
     hash_flags: &HashFlags,
     sign_key: Option<&Path>,
+    do_timestamp: bool,
+    tsa_url: &str,
     info: &BagInfoArgs,
     use_gpu: bool,
 ) -> Result<()> {
@@ -778,7 +848,7 @@ fn cmd_update(
     existing_tags.retain(|(k, _)| !override_keys.contains(k));
     existing_tags.extend(new_tags);
 
-    let classic_only = !dir.join("pqc-merkle.json").is_file() && sign_key.is_none();
+    let classic_only = !dir.join("pqc-merkle.json").is_file() && sign_key.is_none() && !do_timestamp;
     let sel = HashSelection::from_algs(&algs, !classic_only || sign_key.is_some());
     let t0 = Instant::now();
     let entries = hash_payload_parallel(dir, use_gpu, sel)?;
@@ -797,6 +867,9 @@ fn cmd_update(
         payload_bytes,
         payload_files
     );
+    if do_timestamp {
+        cmd_timestamp(dir, tsa_url, false)?;
+    }
     Ok(())
 }
 
@@ -805,6 +878,7 @@ fn cmd_validate(
     fast: bool,
     completeness_only: bool,
     pubkey_override: Option<&Path>,
+    require_pubkeys: &[PathBuf],
     use_gpu: bool,
 ) -> Result<()> {
     let t0 = Instant::now();
@@ -941,8 +1015,11 @@ fn cmd_validate(
 
     // Full cryptographic validation (parallel single-pass hashing, optional GPU batch SHA-256)
     let needs_merkle = dir.join("pqc-merkle.json").is_file()
+        || dir.join("pqc-custody.json").is_file()
+        || dir.join("pqc-timestamp.json").is_file()
         || info_merkle_root.is_some()
         || pubkey_override.is_some()
+        || !require_pubkeys.is_empty()
         || info_pqc_pubkey_sha512.is_some();
     let manifest_algs: Vec<HashAlg> = payload_manifests.iter().map(|(a, _)| *a).collect();
     let sel = HashSelection::from_algs(&manifest_algs, needs_merkle);
@@ -1055,7 +1132,12 @@ fn cmd_validate(
         }
 
         if !merkle_path.is_file() {
-            if require_sig || sig_path.is_file() {
+            if require_sig
+                || sig_path.is_file()
+                || !require_pubkeys.is_empty()
+                || dir.join("pqc-custody.json").is_file()
+                || dir.join("pqc-timestamp.json").is_file()
+            {
                 errors.push(
                     "MISSING pqc-merkle.json (required for signature verification)".to_string(),
                 );
@@ -1127,6 +1209,117 @@ fn cmd_validate(
                     }
                 }
             }
+
+            // 4b. Verify multi-party chain-of-custody co-signatures (pqc-custody.json)
+            let custody_path = dir.join("pqc-custody.json");
+            let mut req_pks: Vec<PqcPublicKeyFile> = Vec::new();
+            for pk_path in require_pubkeys {
+                let pf: PqcPublicKeyFile = serde_json::from_str(
+                    &fs::read_to_string(pk_path)
+                        .with_context(|| format!("reading required pubkey {}", pk_path.display()))?,
+                )?;
+                req_pks.push(pf);
+            }
+            if !custody_path.is_file() {
+                if !req_pks.is_empty() {
+                    errors.push(
+                        "MISSING pqc-custody.json (required because --require-pubkey was specified)"
+                            .to_string(),
+                    );
+                }
+            } else {
+                let chain: CustodyChainFile =
+                    serde_json::from_str(&fs::read_to_string(&custody_path)?)?;
+                let c_errs = verify_custody_chain(
+                    &chain,
+                    &raw,
+                    &recomputed.merkle_root_sha3_512,
+                    &req_pks,
+                )?;
+                if !c_errs.is_empty() {
+                    errors.extend(c_errs);
+                } else {
+                    for att in &chain.attestations {
+                        println!(
+                            "  ✓ Custody Link #{} PASS ({} [{}], {}, pubkey sha512: {}…)",
+                            att.seq,
+                            att.signer,
+                            att.role,
+                            att.standard,
+                            &att.public_key_sha512[..16.min(att.public_key_sha512.len())]
+                        );
+                    }
+                }
+            }
+
+            // 4c. Verify RFC 3161 trusted timestamps offline (pqc-timestamp.json + .tsr tokens)
+            let ts_path = dir.join("pqc-timestamp.json");
+            if ts_path.is_file() {
+                let tsm: TimestampManifestFile =
+                    serde_json::from_str(&fs::read_to_string(&ts_path)?)?;
+                if tsm.schema != TIMESTAMP_SCHEMA || tsm.records.is_empty() {
+                    errors.push("INVALID pqc-timestamp.json (bad schema or empty records)".into());
+                } else {
+                    let mut prev_tsr_raw: Option<Vec<u8>> = None;
+                    for (idx, rec) in tsm.records.iter().enumerate() {
+                        let expected_seq = idx + 1;
+                        if rec.seq != expected_seq {
+                            errors.push(format!(
+                                "RFC 3161 TIMESTAMP #{expected_seq}: sequence mismatch (got {})",
+                                rec.seq
+                            ));
+                        }
+                        let tsr_file_path = dir.join(&rec.tsr_file);
+                        if !tsr_file_path.is_file() {
+                            errors.push(format!(
+                                "MISSING RFC 3161 TOKEN: {}",
+                                rec.tsr_file
+                            ));
+                            prev_tsr_raw = None;
+                            continue;
+                        }
+                        let tsr_bytes = fs::read(&tsr_file_path)?;
+                        let actual_tsr_sha = hex::encode(sha512_bytes(&tsr_bytes));
+                        if actual_tsr_sha != rec.tsr_sha512 {
+                            errors.push(format!(
+                                "TAMPERED RFC 3161 TOKEN {}: sha512 mismatch",
+                                rec.tsr_file
+                            ));
+                        }
+                        let expected_imprint: [u8; 64] = if idx == 0 {
+                            sha512_bytes(&raw)
+                        } else if let Some(ref prev_bytes) = prev_tsr_raw {
+                            compute_renewal_imprint_sha512(&raw, prev_bytes)
+                        } else {
+                            errors.push(format!(
+                                "RFC 3161 RENEWAL #{expected_seq}: missing previous TSR bytes"
+                            ));
+                            continue;
+                        };
+                        match verify_tsr_imprint(&tsr_bytes, &expected_imprint) {
+                            Ok(parsed) => {
+                                if parsed.imprint_sha512_hex != rec.message_imprint_sha512 {
+                                    errors.push(format!(
+                                        "RFC 3161 TIMESTAMP #{expected_seq}: recorded imprint disagrees with DER token"
+                                    ));
+                                } else {
+                                    println!(
+                                        "  ✓ RFC 3161 Timestamp #{} PASS ({}, Serial {}, genTime {}, TSA {})",
+                                        rec.seq, rec.kind, parsed.serial_hex, parsed.gen_time_utc, rec.tsa_url
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(format!(
+                                    "RFC 3161 TIMESTAMP #{expected_seq} INVALID ({}): {e}",
+                                    rec.tsr_file
+                                ));
+                            }
+                        }
+                        prev_tsr_raw = Some(tsr_bytes);
+                    }
+                }
+            }
         }
     }
 
@@ -1151,6 +1344,381 @@ fn cmd_validate(
             ""
         }
     );
+    Ok(())
+}
+
+/// Refresh all existing tagmanifest-*.txt files in `dir` after adding or updating
+/// top-level preservation tag files (e.g. `pqc-custody.json`, `pqc-timestamp.json`, `.tsr`/`.tsq`),
+/// without re-hashing any payload files in `data/`.
+fn refresh_tagmanifests(dir: &Path) -> Result<()> {
+    let mut algs: Vec<HashAlg> = find_manifests(dir, "tagmanifest-")?
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
+    if algs.is_empty() {
+        algs = find_manifests(dir, "manifest-")?
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect();
+    }
+    if algs.is_empty() {
+        return Ok(());
+    }
+    let mut tag_files: Vec<String> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("tagmanifest-") || name == "premis.xml" {
+            continue;
+        }
+        if name == "bagit.txt"
+            || name == "bag-info.txt"
+            || name == "fetch.txt"
+            || name.starts_with("manifest-")
+            || name.starts_with("pqc-")
+        {
+            tag_files.push(name);
+        }
+    }
+    tag_files.sort();
+    let tag_sel = HashSelection::from_algs(&algs, false);
+    let tag_hashes: Vec<(String, bagit_pq_core::MultiDigest)> = tag_files
+        .par_iter()
+        .map(|tf| -> Result<(String, bagit_pq_core::MultiDigest)> {
+            let md = hash_file_selected(&dir.join(tf), tag_sel)?;
+            Ok((tf.clone(), md))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for alg in &algs {
+        let lines: Vec<(String, String)> = tag_hashes
+            .iter()
+            .map(|(tf, md)| (md.get(*alg).to_string(), tf.clone()))
+            .collect();
+        let fname = format!("tagmanifest-{}.txt", alg.as_bagit_name());
+        fs::write(dir.join(&fname), format_manifest(&lines))?;
+    }
+    Ok(())
+}
+
+fn fetch_rfc3161_tsr(tsa_url: &str, tsq_der: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(30))
+        .build();
+    let resp = agent
+        .post(tsa_url)
+        .set("Content-Type", "application/timestamp-query")
+        .set("User-Agent", &format!("bagit-pq/{}", env!("CARGO_PKG_VERSION")))
+        .send_bytes(tsq_der)
+        .map_err(|e| anyhow!("RFC 3161 TSA HTTP request to {tsa_url} failed: {e}"))?;
+    let mut out = Vec::new();
+    resp.into_reader()
+        .take(512 * 1024)
+        .read_to_end(&mut out)
+        .context("reading RFC 3161 TSA response body")?;
+    if out.is_empty() {
+        bail!("RFC 3161 TSA {tsa_url} returned an empty response");
+    }
+    Ok(out)
+}
+
+fn cmd_timestamp(dir: &Path, tsa_url: &str, renew: bool) -> Result<()> {
+    let merkle_path = dir.join("pqc-merkle.json");
+    if !merkle_path.is_file() {
+        bail!(
+            "missing pqc-merkle.json in {} (run `bagit-pq create` or `update` without --classic-only first)",
+            dir.display()
+        );
+    }
+    let merkle_bytes = fs::read(&merkle_path)?;
+    let ts_manifest_path = dir.join("pqc-timestamp.json");
+
+    let mut manifest = if renew && ts_manifest_path.is_file() {
+        serde_json::from_str::<TimestampManifestFile>(&fs::read_to_string(&ts_manifest_path)?)?
+    } else {
+        TimestampManifestFile {
+            schema: TIMESTAMP_SCHEMA.to_string(),
+            target_file: "pqc-merkle.json".to_string(),
+            records: Vec::new(),
+        }
+    };
+
+    let (seq, kind, imprint, tsq_name, tsr_name, prev_tsr_sha512) =
+        if manifest.records.is_empty() {
+            let digest = sha512_bytes(&merkle_bytes);
+            (
+                1usize,
+                "initial".to_string(),
+                digest,
+                "pqc-merkle.json.tsq".to_string(),
+                "pqc-merkle.json.tsr".to_string(),
+                None,
+            )
+        } else {
+            let prev = manifest.records.last().unwrap();
+            let prev_tsr_bytes = fs::read(dir.join(&prev.tsr_file)).with_context(|| {
+                format!(
+                    "reading previous TSR {} for renewal",
+                    dir.join(&prev.tsr_file).display()
+                )
+            })?;
+            let next_seq = prev.seq + 1;
+            let digest = compute_renewal_imprint_sha512(&merkle_bytes, &prev_tsr_bytes);
+            (
+                next_seq,
+                "renewal".to_string(),
+                digest,
+                format!("pqc-merkle.renewal-{next_seq}.tsq"),
+                format!("pqc-merkle.renewal-{next_seq}.tsr"),
+                Some(prev.tsr_sha512.clone()),
+            )
+        };
+
+    // Derive a unique positive 64-bit nonce from UTC nanos XOR imprint prefix
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(1) as u64;
+    let imp_u64 = u64::from_be_bytes(imprint[0..8].try_into().unwrap());
+    let nonce = (nanos ^ imp_u64) | 1;
+
+    let tsq = build_tsq_sha512(&imprint, nonce);
+    let tsr = fetch_rfc3161_tsr(tsa_url, &tsq)?;
+    let parsed = verify_tsr_imprint(&tsr, &imprint)
+        .context("TSA returned an invalid or mismatched RFC 3161 TimeStampResp")?;
+
+    fs::write(dir.join(&tsq_name), &tsq)?;
+    fs::write(dir.join(&tsr_name), &tsr)?;
+
+    let tsr_sha512 = hex::encode(sha512_bytes(&tsr));
+    let rec = TimestampRecord {
+        seq,
+        kind: kind.clone(),
+        tsa_url: tsa_url.to_string(),
+        hash_algorithm: "sha512".to_string(),
+        target_file: "pqc-merkle.json".to_string(),
+        message_imprint_sha512: parsed.imprint_sha512_hex.clone(),
+        tsq_file: tsq_name.clone(),
+        tsr_file: tsr_name.clone(),
+        tsr_bytes: tsr.len(),
+        tsr_sha512,
+        serial_hex: parsed.serial_hex.clone(),
+        gen_time_utc: parsed.gen_time_utc.clone(),
+        recorded_at_utc: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        prev_tsr_sha512,
+    };
+    manifest.records.push(rec);
+    fs::write(
+        &ts_manifest_path,
+        serde_json::to_string_pretty(&manifest)? + "\n",
+    )?;
+    refresh_tagmanifests(dir)?;
+
+    println!(
+        "  ✓ RFC 3161 {} timestamp #{} recorded ({})",
+        kind, seq, tsa_url
+    );
+    println!("    Serial:   {}", parsed.serial_hex);
+    println!("    GenTime:  {}", parsed.gen_time_utc);
+    println!("    Files:    {}, {}, pqc-timestamp.json", tsq_name, tsr_name);
+    Ok(())
+}
+
+fn cmd_cosign(
+    dir: &Path,
+    sign_key: &Path,
+    signer: &str,
+    role: &str,
+    note: &str,
+    do_timestamp: bool,
+    tsa_url: &str,
+) -> Result<()> {
+    let merkle_path = dir.join("pqc-merkle.json");
+    if !merkle_path.is_file() {
+        bail!(
+            "missing pqc-merkle.json in {} (cannot co-sign without a Merkle manifest)",
+            dir.display()
+        );
+    }
+    let merkle_bytes = fs::read(&merkle_path)?;
+    let merkle: MerkleManifest = serde_json::from_slice(&merkle_bytes)?;
+
+    let kp: PqcKeypairFile = serde_json::from_str(
+        &fs::read_to_string(sign_key)
+            .with_context(|| format!("reading keypair {}", sign_key.display()))?,
+    )?;
+
+    let custody_path = dir.join("pqc-custody.json");
+    let existing = if custody_path.is_file() {
+        Some(serde_json::from_str::<CustodyChainFile>(
+            &fs::read_to_string(&custody_path)?,
+        )?)
+    } else {
+        None
+    };
+
+    let now_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let t0 = Instant::now();
+    let chain = append_custody_attestation(
+        existing,
+        &kp,
+        &merkle_bytes,
+        &merkle.merkle_root_sha3_512,
+        signer,
+        role,
+        &now_utc,
+        note,
+    )?;
+    let link = chain.attestations.last().unwrap().clone();
+    fs::write(
+        &custody_path,
+        serde_json::to_string_pretty(&chain)? + "\n",
+    )?;
+    refresh_tagmanifests(dir)?;
+
+    println!(
+        "✓ Custody link #{} signed in {:.2?} (pqc-custody.json)",
+        link.seq,
+        t0.elapsed()
+    );
+    println!("  Signer:       {} [{}]", link.signer, link.role);
+    println!("  Algorithm:    {}", link.standard);
+    println!("  PubKey SHA512: {}", link.public_key_sha512);
+    println!("  Chain Hash:   {}", link.attestation_sha512);
+    if do_timestamp {
+        let renew = dir.join("pqc-timestamp.json").is_file();
+        cmd_timestamp(dir, tsa_url, renew)?;
+    }
+    Ok(())
+}
+
+fn cmd_premis(dir: &Path, out: Option<&Path>, do_verify: bool, use_gpu: bool) -> Result<()> {
+    let live_verify_outcome = if do_verify {
+        cmd_validate(dir, false, false, None, &[], use_gpu)?;
+        Some("pass")
+    } else {
+        None
+    };
+
+    let decl = parse_bagit_txt(&fs::read_to_string(dir.join("bagit.txt"))?)?;
+    let info_tags = if dir.join("bag-info.txt").is_file() {
+        parse_bag_info(&fs::read_to_string(dir.join("bag-info.txt"))?)?
+    } else {
+        Vec::new()
+    };
+
+    let (entries, merkle_root): (Vec<PayloadEntry>, Option<String>) =
+        if dir.join("pqc-merkle.json").is_file() {
+            let m: MerkleManifest =
+                serde_json::from_str(&fs::read_to_string(dir.join("pqc-merkle.json"))?)?;
+            (m.entries, Some(m.merkle_root_sha3_512))
+        } else {
+            // Classic-only bag fallback: synthesize entries from manifest-*.txt + file sizes
+            let manifests = find_manifests(dir, "manifest-")?;
+            let mut by_path: BTreeMap<String, PayloadEntry> = BTreeMap::new();
+            for (alg, mpath) in &manifests {
+                let map = parse_manifest(&fs::read_to_string(mpath)?)?;
+                for (rel, digest) in map {
+                    let bytes = fs::metadata(dir.join(&rel)).map(|m| m.len()).unwrap_or(0);
+                    let e = by_path.entry(rel.clone()).or_insert_with(|| PayloadEntry {
+                        path: rel,
+                        bytes,
+                        md5: String::new(),
+                        sha1: String::new(),
+                        sha512: String::new(),
+                        sha3_512: String::new(),
+                        sha256: String::new(),
+                        blake3: String::new(),
+                        cidv1: String::new(),
+                    });
+                    match alg {
+                        HashAlg::Md5 => e.md5 = digest,
+                        HashAlg::Sha1 => e.sha1 = digest,
+                        HashAlg::Sha256 => e.sha256 = digest,
+                        HashAlg::Sha512 => e.sha512 = digest,
+                        HashAlg::Sha3_512 => e.sha3_512 = digest,
+                        HashAlg::Blake3 => e.blake3 = digest,
+                    }
+                }
+            }
+            (by_path.into_values().collect(), None)
+        };
+
+    let payload_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+    let oxum = info_tags
+        .iter()
+        .find(|(k, _)| k == "Payload-Oxum")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| format!("{}.{}", payload_bytes, entries.len()));
+
+    let primary_sig: Option<PqcSignatureFile> = if dir.join("pqc-signature.json").is_file() {
+        Some(serde_json::from_str(&fs::read_to_string(
+            dir.join("pqc-signature.json"),
+        )?)?)
+    } else {
+        None
+    };
+    let custody: Option<CustodyChainFile> = if dir.join("pqc-custody.json").is_file() {
+        Some(serde_json::from_str(&fs::read_to_string(
+            dir.join("pqc-custody.json"),
+        )?)?)
+    } else {
+        None
+    };
+    let timestamps: Option<TimestampManifestFile> = if dir.join("pqc-timestamp.json").is_file() {
+        Some(serde_json::from_str(&fs::read_to_string(
+            dir.join("pqc-timestamp.json"),
+        )?)?)
+    } else {
+        None
+    };
+
+    let bag_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "bag".to_string());
+    let now_utc = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let sw_agent = format!("bagit-pq/{}", env!("CARGO_PKG_VERSION"));
+
+    let xml = build_premis_xml(&PremisExportInput {
+        bag_name: &bag_name,
+        bag_version: &decl.version,
+        generated_utc: &now_utc,
+        software_agent: &sw_agent,
+        payload_oxum: &oxum,
+        merkle_root_sha3_512: merkle_root.as_deref(),
+        bag_info: &info_tags,
+        entries: &entries,
+        primary_sig: primary_sig.as_ref(),
+        custody: custody.as_ref(),
+        timestamps: timestamps.as_ref(),
+        live_verify_outcome,
+    });
+
+    match out {
+        Some(p) if p.as_os_str() == "-" => {
+            print!("{xml}");
+        }
+        Some(p) => {
+            fs::write(p, &xml)?;
+            println!(
+                "✓ Wrote PREMIS 3.0 XML ({} bytes, {} file objects) -> {}",
+                xml.len(),
+                entries.len(),
+                p.display()
+            );
+        }
+        None => {
+            let default_out = dir.join("premis.xml");
+            fs::write(&default_out, &xml)?;
+            println!(
+                "✓ Wrote PREMIS 3.0 XML ({} bytes, {} file objects) -> {}",
+                xml.len(),
+                entries.len(),
+                default_out.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1220,6 +1788,20 @@ fn cmd_info(dir: &Path, as_json: bool) -> Result<()> {
     } else {
         None
     };
+    let custody: Option<CustodyChainFile> = if dir.join("pqc-custody.json").is_file() {
+        Some(serde_json::from_str(&fs::read_to_string(
+            dir.join("pqc-custody.json"),
+        )?)?)
+    } else {
+        None
+    };
+    let timestamps: Option<TimestampManifestFile> = if dir.join("pqc-timestamp.json").is_file() {
+        Some(serde_json::from_str(&fs::read_to_string(
+            dir.join("pqc-timestamp.json"),
+        )?)?)
+    } else {
+        None
+    };
 
     if as_json {
         let obj = serde_json::json!({
@@ -1233,7 +1815,9 @@ fn cmd_info(dir: &Path, as_json: bool) -> Result<()> {
                 "standard": s.standard,
                 "public_key_sha512": s.public_key_sha512,
                 "signature_bytes": s.signature_bytes
-            }))
+            })),
+            "pqc_custody": custody,
+            "pqc_timestamps": timestamps
         });
         println!("{}", serde_json::to_string_pretty(&obj)?);
     } else {
@@ -1252,6 +1836,32 @@ fn cmd_info(dir: &Path, as_json: bool) -> Result<()> {
             println!("  Algorithm:     {}", s.standard);
             println!("  PubKey SHA512: {}", s.public_key_sha512);
             println!("  Sig Size:      {} bytes", s.signature_bytes);
+        }
+        if let Some(c) = custody {
+            println!("--- Chain-of-Custody Co-Signatures ({}) ---", c.attestations.len());
+            for a in c.attestations {
+                println!(
+                    "  #{} {} [{}] @ {} ({}, pubkey {}…)",
+                    a.seq,
+                    a.signer,
+                    a.role,
+                    a.timestamp_utc,
+                    a.standard,
+                    &a.public_key_sha512[..16.min(a.public_key_sha512.len())]
+                );
+                if !a.note.is_empty() {
+                    println!("     Note: {}", a.note);
+                }
+            }
+        }
+        if let Some(ts) = timestamps {
+            println!("--- RFC 3161 Trusted Timestamps ({}) ---", ts.records.len());
+            for r in ts.records {
+                println!(
+                    "  #{} [{}] {} · Serial {} · TSA {}",
+                    r.seq, r.kind, r.gen_time_utc, r.serial_hex, r.tsa_url
+                );
+            }
         }
     }
     Ok(())
@@ -1335,21 +1945,65 @@ fn main() -> Result<()> {
             dir,
             hash_flags,
             sign,
+            timestamp,
+            tsa_url,
             classic_only,
             info,
-        } => cmd_create(&dir, &hash_flags, sign.as_deref(), classic_only, &info, cli.gpu),
+        } => cmd_create(
+            &dir,
+            &hash_flags,
+            sign.as_deref(),
+            timestamp,
+            &tsa_url,
+            classic_only,
+            &info,
+            cli.gpu,
+        ),
         Commands::Validate {
             dir,
             fast,
             completeness_only,
             pubkey,
-        } => cmd_validate(&dir, fast, completeness_only, pubkey.as_deref(), cli.gpu),
+            require_pubkeys,
+        } => cmd_validate(
+            &dir,
+            fast,
+            completeness_only,
+            pubkey.as_deref(),
+            &require_pubkeys,
+            cli.gpu,
+        ),
+        Commands::Cosign {
+            dir,
+            sign,
+            signer,
+            role,
+            note,
+            timestamp,
+            tsa_url,
+        } => cmd_cosign(&dir, &sign, &signer, &role, &note, timestamp, &tsa_url),
+        Commands::Timestamp {
+            dir,
+            tsa_url,
+            renew,
+        } => cmd_timestamp(&dir, &tsa_url, renew),
+        Commands::Premis { dir, out, verify } => cmd_premis(&dir, out.as_deref(), verify, cli.gpu),
         Commands::Update {
             dir,
             hash_flags,
             sign,
+            timestamp,
+            tsa_url,
             info,
-        } => cmd_update(&dir, &hash_flags, sign.as_deref(), &info, cli.gpu),
+        } => cmd_update(
+            &dir,
+            &hash_flags,
+            sign.as_deref(),
+            timestamp,
+            &tsa_url,
+            &info,
+            cli.gpu,
+        ),
         Commands::Fetch {
             dir,
             generate,

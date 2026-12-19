@@ -1,3 +1,17 @@
+pub mod custody;
+pub mod premis;
+pub mod rfc3161;
+
+pub use custody::{
+    append_custody_attestation, verify_custody_chain, CustodyAttestation, CustodyChainFile,
+    CUSTODY_CONTEXT, CUSTODY_SCHEMA,
+};
+pub use premis::{build_premis_xml, PremisExportInput};
+pub use rfc3161::{
+    build_tsq_sha512, compute_renewal_imprint_sha512, verify_tsr_imprint, ParsedTsrInfo,
+    TimestampManifestFile, TimestampRecord, DEFAULT_TSA_URL, TIMESTAMP_SCHEMA,
+};
+
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use data_encoding::BASE32_NOPAD;
 use fips204::ml_dsa_87;
@@ -138,6 +152,11 @@ impl MultiDigest {
             HashAlg::Blake3 => &self.blake3,
         }
     }
+}
+
+/// Compute raw 64-byte SHA-512 digest of a slice.
+pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
+    Sha512::digest(data).into()
 }
 
 /// Compute CIDv1 (0x01) + raw codec (0x55) + multihash sha3-512 (0x14, len 0x40) + base32lower.
@@ -1337,5 +1356,118 @@ mod tests {
         assert_eq!(via_file.blake3, via_reader.blake3);
         assert_eq!(via_file.cidv1, via_reader.cidv1);
         assert_eq!(via_b3_only.blake3, via_reader.blake3);
+    }
+
+    #[test]
+    fn test_custody_chain_premis_and_rfc3161_tsq() {
+        let (artist_kp, artist_pub) = keygen(PqcAlg::MlDsa87).unwrap();
+        let (museum_kp, museum_pub) = keygen(PqcAlg::MlDsa87).unwrap();
+        let (_, stranger_pub) = keygen(PqcAlg::MlDsa87).unwrap();
+
+        let d = hash_bytes(b"exhibition master payload");
+        let entries = vec![PayloadEntry {
+            path: "data/master.mov".into(),
+            bytes: d.bytes,
+            md5: d.md5,
+            sha1: d.sha1,
+            sha512: d.sha512,
+            sha3_512: d.sha3_512,
+            sha256: d.sha256,
+            blake3: d.blake3,
+            cidv1: d.cidv1,
+        }];
+        let merkle = build_merkle_manifest(entries.clone()).unwrap();
+        let merkle_bytes = serde_json::to_vec_pretty(&merkle).unwrap();
+
+        // Link 1: Artist Studio signs on delivery
+        let chain1 = append_custody_attestation(
+            None,
+            &artist_kp,
+            &merkle_bytes,
+            &merkle.merkle_root_sha3_512,
+            "Hellar Studios LLC",
+            "Artist Studio",
+            "2026-12-18T22:00:00Z",
+            "Delivered exhibition master",
+        )
+        .unwrap();
+
+        // Link 2: Museum Conservator co-signs on accession
+        let chain2 = append_custody_attestation(
+            Some(chain1),
+            &museum_kp,
+            &merkle_bytes,
+            &merkle.merkle_root_sha3_512,
+            "Example Museum Conservation",
+            "Museum Conservator",
+            "2026-12-19T10:15:00Z",
+            "Accessioned & verified on ingest",
+        )
+        .unwrap();
+
+        assert_eq!(chain2.attestations.len(), 2);
+        assert!(chain2.attestations[0].prev_attestation_sha512.is_none());
+        assert_eq!(
+            chain2.attestations[1].prev_attestation_sha512.as_deref(),
+            Some(chain2.attestations[0].attestation_sha512.as_str())
+        );
+
+        // Both required co-signers PASS
+        let errs = verify_custody_chain(
+            &chain2,
+            &merkle_bytes,
+            &merkle.merkle_root_sha3_512,
+            &[artist_pub.clone(), museum_pub.clone()],
+        )
+        .unwrap();
+        assert!(errs.is_empty(), "expected no errors, got: {errs:?}");
+
+        // Requiring an unsigned third party FAILS closed
+        let errs_missing = verify_custody_chain(
+            &chain2,
+            &merkle_bytes,
+            &merkle.merkle_root_sha3_512,
+            &[artist_pub, stranger_pub],
+        )
+        .unwrap();
+        assert!(!errs_missing.is_empty());
+
+        // Tampering a note breaks signature verification
+        let mut tampered = chain2.clone();
+        tampered.attestations[1].note = "Altered note".into();
+        let errs_tamper = verify_custody_chain(
+            &tampered,
+            &merkle_bytes,
+            &merkle.merkle_root_sha3_512,
+            &[],
+        )
+        .unwrap();
+        assert!(!errs_tamper.is_empty());
+
+        // RFC 3161 SHA-512 TimeStampReq DER sanity check
+        let digest: [u8; 64] = Sha512::digest(&merkle_bytes).into();
+        let tsq = build_tsq_sha512(&digest, 0x123456789abcdef0);
+        assert_eq!(tsq[0], 0x30); // ASN.1 SEQUENCE
+        assert!(tsq.windows(64).any(|w| w == digest));
+
+        // PREMIS 3.0 XML export sanity check
+        let xml = build_premis_xml(&PremisExportInput {
+            bag_name: "artwork_001",
+            bag_version: "1.0",
+            generated_utc: "2026-12-19T10:20:00Z",
+            software_agent: "bagit-pq/0.4.0",
+            payload_oxum: "25.1",
+            merkle_root_sha3_512: Some(&merkle.merkle_root_sha3_512),
+            bag_info: &[("External-Identifier".into(), "ACC-2026.042".into())],
+            entries: &entries,
+            primary_sig: None,
+            custody: Some(&chain2),
+            timestamps: None,
+            live_verify_outcome: Some("pass"),
+        });
+        assert!(xml.contains("xmlns=\"http://www.loc.gov/premis/v3\""));
+        assert!(xml.contains("event:custody-cosign-2"));
+        assert!(xml.contains("Museum Conservator"));
+        assert!(xml.contains("ACC-2026.042"));
     }
 }

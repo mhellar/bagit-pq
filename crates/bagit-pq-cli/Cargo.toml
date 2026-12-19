@@ -20,5 +20,6 @@ hex = "0.4"
 pollster = "0.4"
 rayon = "1.10"
 serde_json = "1.0"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 walkdir = "2.5"
 wgpu = "24.0"
